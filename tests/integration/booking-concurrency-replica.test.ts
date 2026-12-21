@@ -10,6 +10,14 @@ import { DoctorProfile } from '../../src/server/models/DoctorProfile.js';
 import { PatientProfile } from '../../src/server/models/PatientProfile.js';
 import { DoctorAvailability } from '../../src/server/models/DoctorAvailability.js';
 import { Appointment } from '../../src/server/models/Appointment.js';
+import {
+  validateAtlasVerifyUri,
+  assertConnectedVerifyDbName,
+  inspectCollectionIndexesReadOnly,
+  assertIndexReportsValid,
+  runVerifiedSyntheticCleanup,
+  type CleanupTarget,
+} from '../../scripts/atlasSafety.js';
 
 describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () => {
   let isConnectedToReplicaSet = false;
@@ -30,7 +38,58 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
   let patientToken: string = '';
   let receptionistToken: string = '';
 
+  const runId = `rep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const testSuffix = Date.now().toString();
+
+  async function cleanupTestTenant(): Promise<void> {
+    if (!testHospitalId || mongoose.connection.readyState !== 1) return;
+    const hId = testHospitalId;
+    const dependentTargets: CleanupTarget[] = [
+      {
+        name: 'Appointment',
+        deleteMany: () => Appointment.deleteMany({ hospitalId: hId }),
+        countRemaining: () => Appointment.countDocuments({ hospitalId: hId }),
+      },
+      {
+        name: 'DoctorAvailability',
+        deleteMany: () => DoctorAvailability.deleteMany({ hospitalId: hId }),
+        countRemaining: () => DoctorAvailability.countDocuments({ hospitalId: hId }),
+      },
+      {
+        name: 'PatientProfile',
+        deleteMany: () => PatientProfile.deleteMany({ hospitalId: hId }),
+        countRemaining: () => PatientProfile.countDocuments({ hospitalId: hId }),
+      },
+      {
+        name: 'DoctorProfile',
+        deleteMany: () => DoctorProfile.deleteMany({ hospitalId: hId }),
+        countRemaining: () => DoctorProfile.countDocuments({ hospitalId: hId }),
+      },
+      {
+        name: 'Department',
+        deleteMany: () => Department.deleteMany({ hospitalId: hId }),
+        countRemaining: () => Department.countDocuments({ hospitalId: hId }),
+      },
+      {
+        name: 'User',
+        deleteMany: () => User.deleteMany({ hospitalId: hId }),
+        countRemaining: () => User.countDocuments({ hospitalId: hId }),
+      },
+    ];
+    const parentTarget: CleanupTarget = {
+      name: 'Hospital',
+      deleteMany: () => Hospital.deleteOne({ _id: hId }),
+      countRemaining: () => Hospital.countDocuments({ _id: hId }),
+    };
+
+    const cleanupResult = await runVerifiedSyntheticCleanup(dependentTargets, parentTarget);
+    if (!cleanupResult.ok) {
+      throw new Error(
+        `FAIL: Replica-set test cleanup failed (${runId}): ${cleanupResult.errors.join('; ')}`,
+      );
+    }
+    testHospitalId = null;
+  }
 
   beforeAll(async () => {
     const mongoUri = process.env.MONGODB_URI || process.env.MONGODB_TEST_URI;
@@ -46,21 +105,35 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       return;
     }
 
+    // Strict URI validation when live verification is requested
+    if (isLiveRequested) {
+      const uriCheck = validateAtlasVerifyUri(mongoUri);
+      if (!uriCheck.valid) {
+        throw new Error(`FAIL: Strict live replica URI validation failed: ${uriCheck.reason}`);
+      }
+    }
+
     try {
       if (mongoose.connection.readyState === 0) {
-        await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 3000 });
+        await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
       }
 
-      if (mongoose.connection.readyState === 1) {
-        const adminDb = mongoose.connection.db?.admin();
-        if (adminDb) {
-          try {
-            const serverStatus: any = await adminDb.command({ hello: 1 });
-            isConnectedToReplicaSet = Boolean(serverStatus.setName || serverStatus.hosts);
-          } catch {
-            const isMasterStatus: any = await adminDb.command({ isMaster: 1 });
-            isConnectedToReplicaSet = Boolean(isMasterStatus.setName || isMasterStatus.hosts);
-          }
+      if (mongoose.connection.readyState !== 1) {
+        throw new Error('MongoDB connection did not reach readyState 1.');
+      }
+
+      if (isLiveRequested) {
+        assertConnectedVerifyDbName(mongoose.connection.name);
+      }
+
+      const adminDb = mongoose.connection.db?.admin();
+      if (adminDb) {
+        try {
+          const serverStatus: any = await adminDb.command({ hello: 1 });
+          isConnectedToReplicaSet = Boolean(serverStatus.setName || serverStatus.hosts);
+        } catch {
+          const isMasterStatus: any = await adminDb.command({ isMaster: 1 });
+          isConnectedToReplicaSet = Boolean(isMasterStatus.setName || isMasterStatus.hosts);
         }
       }
 
@@ -76,23 +149,24 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
         return;
       }
 
-      // Synchronize indexes on live replica set
-      await Promise.all([
-        Hospital.syncIndexes(),
-        User.syncIndexes(),
-        Department.syncIndexes(),
-        DoctorProfile.syncIndexes(),
-        PatientProfile.syncIndexes(),
-        DoctorAvailability.syncIndexes(),
-        Appointment.syncIndexes(),
+      // Strictly read-only index inspection — NEVER calls syncIndexes(), dropIndexes(), or init()
+      const indexReports = await Promise.all([
+        inspectCollectionIndexesReadOnly('Hospital', Hospital),
+        inspectCollectionIndexesReadOnly('User', User),
+        inspectCollectionIndexesReadOnly('Department', Department),
+        inspectCollectionIndexesReadOnly('DoctorProfile', DoctorProfile),
+        inspectCollectionIndexesReadOnly('PatientProfile', PatientProfile),
+        inspectCollectionIndexesReadOnly('DoctorAvailability', DoctorAvailability),
+        inspectCollectionIndexesReadOnly('Appointment', Appointment),
       ]);
+      assertIndexReportsValid(indexReports);
 
-      // Create test hospital tenant
+      // Create synthetic test hospital tenant owned by this runId
       const hospital = await Hospital.create({
-        name: `Replica Concurrency Test Hospital ${testSuffix}`,
+        name: `Replica Concurrency Test Hospital ${runId}`,
         code: `HOSP-REP-${testSuffix.slice(-6)}`,
         licenseNumber: `LIC-REP-${testSuffix.slice(-6)}`,
-        email: `replica-${testSuffix}@hospital.test`,
+        email: `replica-${runId}@hospital.test`,
         phone: '555-0199',
         address: {
           street: '100 Replica Way',
@@ -107,17 +181,19 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
 
       const dept = await Department.create({
         hospitalId: testHospitalId,
-        name: 'General Medicine Replica',
+        name: `General Medicine Replica ${runId}`,
         code: `GEN-REP-${testSuffix.slice(-4)}`,
         isActive: true,
       });
 
-      // Doctor 1
       const docUser1 = await User.create({
         hospitalId: testHospitalId,
-        email: `doc1-${testSuffix}@hospital.test`,
+        email: `doc1-${runId}@hospital.test`,
         passwordHash: '$2b$12$eXampleHashedPasswordForTestPurposesOnly00000000000',
         role: 'DOCTOR',
+        firstName: 'Rep',
+        lastName: 'DocOne',
+        status: 'ACTIVE',
       });
       doctor1UserId = docUser1._id;
 
@@ -134,12 +210,14 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       });
       testDoctor1Id = doctor1._id;
 
-      // Doctor 2
       const docUser2 = await User.create({
         hospitalId: testHospitalId,
-        email: `doc2-${testSuffix}@hospital.test`,
+        email: `doc2-${runId}@hospital.test`,
         passwordHash: '$2b$12$eXampleHashedPasswordForTestPurposesOnly00000000000',
         role: 'DOCTOR',
+        firstName: 'Rep',
+        lastName: 'DocTwo',
+        status: 'ACTIVE',
       });
       doctor2UserId = docUser2._id;
 
@@ -156,12 +234,11 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       });
       testDoctor2Id = doctor2._id;
 
-      // Weekly availability for both doctors
       await DoctorAvailability.create([
         {
           hospitalId: testHospitalId,
           doctorId: testDoctor1Id,
-          dayOfWeek: 1, // Monday
+          dayOfWeek: 1,
           startTime: '08:00',
           endTime: '18:00',
           slotDurationMinutes: 30,
@@ -170,7 +247,7 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
         {
           hospitalId: testHospitalId,
           doctorId: testDoctor2Id,
-          dayOfWeek: 1, // Monday
+          dayOfWeek: 1,
           startTime: '08:00',
           endTime: '18:00',
           slotDurationMinutes: 30,
@@ -178,16 +255,17 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
         },
       ]);
 
-      // Patient User (Account)
       const patUser = await User.create({
         hospitalId: testHospitalId,
-        email: `patient-${testSuffix}@hospital.test`,
+        email: `patient-${runId}@hospital.test`,
         passwordHash: '$2b$12$eXampleHashedPasswordForTestPurposesOnly00000000000',
         role: 'PATIENT',
+        firstName: 'Rep',
+        lastName: 'Patient',
+        status: 'ACTIVE',
       });
       patientUserId = patUser._id;
 
-      // Sibling Patient Profile 1 (Primary)
       const patient1 = await PatientProfile.create({
         hospitalId: testHospitalId,
         userId: patientUserId,
@@ -209,7 +287,6 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       });
       testPatient1Id = patient1._id;
 
-      // Sibling Patient Profile 2 (Dependent under same user account)
       const patient2 = await PatientProfile.create({
         hospitalId: testHospitalId,
         userId: patientUserId,
@@ -231,21 +308,24 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       });
       testPatient2Id = patient2._id;
 
-      // Generate tokens
       patientToken = generateAccessToken({
         userId: patientUserId.toString(),
-        email: `patient-${testSuffix}@hospital.test`,
+        email: `patient-${runId}@hospital.test`,
         role: 'PATIENT',
         hospitalId: testHospitalId.toString(),
       });
 
       receptionistToken = generateAccessToken({
         userId: new mongoose.Types.ObjectId().toString(),
-        email: `receptionist-${testSuffix}@hospital.test`,
+        email: `receptionist-${runId}@hospital.test`,
         role: 'RECEPTIONIST',
         hospitalId: testHospitalId.toString(),
       });
     } catch (setupErr: any) {
+      // Trigger verified cleanup of any partially created synthetic records
+      await cleanupTestTenant().catch((cleanupErr) => {
+        console.error('Partial setup cleanup failed:', cleanupErr.message);
+      });
       if (isLiveRequested) {
         throw new Error(`FAIL: Real replica set setup failed: ${setupErr.message}`);
       }
@@ -254,22 +334,9 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
   });
 
   afterAll(async () => {
-    if (isConnectedToReplicaSet && testHospitalId) {
-      await Promise.all([
-        Hospital.deleteOne({ _id: testHospitalId }),
-        Department.deleteMany({ hospitalId: testHospitalId }),
-        DoctorProfile.deleteMany({ hospitalId: testHospitalId }),
-        PatientProfile.deleteMany({ hospitalId: testHospitalId }),
-        DoctorAvailability.deleteMany({ hospitalId: testHospitalId }),
-        Appointment.deleteMany({ hospitalId: testHospitalId }),
-        User.deleteMany({ hospitalId: testHospitalId }),
-      ]);
-    }
+    await cleanupTestTenant();
   });
 
-  // -------------------------------------------------------------------------
-  // 1. Simultaneous requests for same doctor exact slot
-  // -------------------------------------------------------------------------
   it('Simultaneous API requests for the same doctor and exact time slot — exactly one succeeds', async () => {
     if (!isConnectedToReplicaSet) {
       if (isLiveRequested) {
@@ -281,44 +348,36 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       return;
     }
 
-    // Schedule 7 days in future on Monday
     const targetSlotStart = new Date(Date.now() + 7 * 86400000);
-    // Find next Monday
-    const day = targetSlotStart.getDay();
-    const diff = (1 + 7 - day) % 7 || 7;
+    const diff = (1 + 7 - targetSlotStart.getDay()) % 7 || 7;
     targetSlotStart.setDate(targetSlotStart.getDate() + diff);
     targetSlotStart.setHours(10, 0, 0, 0);
     const targetSlotEnd = new Date(targetSlotStart.getTime() + 30 * 60000);
 
-    const body1 = {
-      patientId: testPatient1Id!.toString(),
-      doctorId: testDoctor1Id!.toString(),
-      startTime: targetSlotStart.toISOString(),
-      endTime: targetSlotEnd.toISOString(),
-      reason: 'Patient 1 simultaneous checkup request',
-    };
-
-    const body2 = {
-      patientId: testPatient2Id!.toString(),
-      doctorId: testDoctor1Id!.toString(),
-      startTime: targetSlotStart.toISOString(),
-      endTime: targetSlotEnd.toISOString(),
-      reason: 'Patient 2 simultaneous checkup request',
-    };
-
-    // Invoke actual appointment booking controller via Express API simultaneously
     const [res1, res2] = await Promise.all([
       makeRequest(app, {
         method: 'POST',
         url: '/api/appointments',
         headers: { authorization: `Bearer ${patientToken}` },
-        body: body1,
+        body: {
+          patientId: testPatient1Id!.toString(),
+          doctorId: testDoctor1Id!.toString(),
+          startTime: targetSlotStart.toISOString(),
+          endTime: targetSlotEnd.toISOString(),
+          reason: `Patient 1 simultaneous checkup ${runId}`,
+        },
       }),
       makeRequest(app, {
         method: 'POST',
         url: '/api/appointments',
         headers: { authorization: `Bearer ${patientToken}` },
-        body: body2,
+        body: {
+          patientId: testPatient2Id!.toString(),
+          doctorId: testDoctor1Id!.toString(),
+          startTime: targetSlotStart.toISOString(),
+          endTime: targetSlotEnd.toISOString(),
+          reason: `Patient 2 simultaneous checkup ${runId}`,
+        },
       }),
     ]);
 
@@ -334,9 +393,6 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
     ).toBe(true);
   });
 
-  // -------------------------------------------------------------------------
-  // 2. Simultaneous requests for same doctor with partial interval overlap
-  // -------------------------------------------------------------------------
   it('Simultaneous API requests for the same doctor with partial interval overlap — exactly one succeeds', async () => {
     if (!isConnectedToReplicaSet) {
       if (isLiveRequested) {
@@ -349,15 +405,12 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
     }
 
     const slotStart1 = new Date(Date.now() + 14 * 86400000);
-    const day = slotStart1.getDay();
-    const diff = (1 + 7 - day) % 7 || 7;
+    const diff = (1 + 7 - slotStart1.getDay()) % 7 || 7;
     slotStart1.setDate(slotStart1.getDate() + diff);
-    slotStart1.setHours(11, 0, 0, 0); // 11:00
-    const slotEnd1 = new Date(slotStart1.getTime() + 30 * 60000); // 11:30
-
-    // Overlapping slot: 11:15 to 11:45
-    const slotStart2 = new Date(slotStart1.getTime() + 15 * 60000); // 11:15
-    const slotEnd2 = new Date(slotStart2.getTime() + 30 * 60000); // 11:45
+    slotStart1.setHours(11, 0, 0, 0);
+    const slotEnd1 = new Date(slotStart1.getTime() + 30 * 60000);
+    const slotStart2 = new Date(slotStart1.getTime() + 15 * 60000);
+    const slotEnd2 = new Date(slotStart2.getTime() + 30 * 60000);
 
     const [res1, res2] = await Promise.all([
       makeRequest(app, {
@@ -369,7 +422,7 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
           doctorId: testDoctor1Id!.toString(),
           startTime: slotStart1.toISOString(),
           endTime: slotEnd1.toISOString(),
-          reason: 'Slot 1: 11:00 - 11:30',
+          reason: `Slot 1: 11:00 - 11:30 ${runId}`,
         },
       }),
       makeRequest(app, {
@@ -381,21 +434,17 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
           doctorId: testDoctor1Id!.toString(),
           startTime: slotStart2.toISOString(),
           endTime: slotEnd2.toISOString(),
-          reason: 'Slot 2 (Overlapping): 11:15 - 11:45',
+          reason: `Slot 2 (Overlapping): 11:15 - 11:45 ${runId}`,
         },
       }),
     ]);
 
     const statusCodes = [res1.statusCode, res2.statusCode].sort();
     expect(statusCodes).toEqual([201, 409]);
-
     const conflictResponse = res1.statusCode === 409 ? res1 : res2;
     expect(conflictResponse.body.error?.code).toBe('DOCTOR_DOUBLE_BOOKING');
   });
 
-  // -------------------------------------------------------------------------
-  // 3. Simultaneous requests for same patient across sibling profiles
-  // -------------------------------------------------------------------------
   it('Simultaneous API requests for same patient across sibling profiles for overlapping times with different doctors — exactly one succeeds', async () => {
     if (!isConnectedToReplicaSet) {
       if (isLiveRequested) {
@@ -408,16 +457,12 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
     }
 
     const slotStart = new Date(Date.now() + 21 * 86400000);
-    const day = slotStart.getDay();
-    const diff = (1 + 7 - day) % 7 || 7;
+    const diff = (1 + 7 - slotStart.getDay()) % 7 || 7;
     slotStart.setDate(slotStart.getDate() + diff);
-    slotStart.setHours(14, 0, 0, 0); // 14:00
-    const slotEnd = new Date(slotStart.getTime() + 30 * 60000); // 14:30
-
-    // Sibling profile 1 books Doctor 1 at 14:00 - 14:30
-    // Sibling profile 2 books Doctor 2 at 14:15 - 14:45 (partially overlapping)
-    const overlapSlotStart = new Date(slotStart.getTime() + 15 * 60000); // 14:15
-    const overlapSlotEnd = new Date(overlapSlotStart.getTime() + 30 * 60000); // 14:45
+    slotStart.setHours(14, 0, 0, 0);
+    const slotEnd = new Date(slotStart.getTime() + 30 * 60000);
+    const overlapSlotStart = new Date(slotStart.getTime() + 15 * 60000);
+    const overlapSlotEnd = new Date(overlapSlotStart.getTime() + 30 * 60000);
 
     const [res1, res2] = await Promise.all([
       makeRequest(app, {
@@ -426,10 +471,10 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
         headers: { authorization: `Bearer ${patientToken}` },
         body: {
           patientId: testPatient1Id!.toString(),
-          doctorId: testDoctor1Id!.toString(), // Doctor 1
+          doctorId: testDoctor1Id!.toString(),
           startTime: slotStart.toISOString(),
           endTime: slotEnd.toISOString(),
-          reason: 'Primary profile consultation',
+          reason: `Primary profile consultation ${runId}`,
         },
       }),
       makeRequest(app, {
@@ -438,17 +483,16 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
         headers: { authorization: `Bearer ${patientToken}` },
         body: {
           patientId: testPatient2Id!.toString(),
-          doctorId: testDoctor2Id!.toString(), // Doctor 2 (different doctor!)
+          doctorId: testDoctor2Id!.toString(),
           startTime: overlapSlotStart.toISOString(),
           endTime: overlapSlotEnd.toISOString(),
-          reason: 'Sibling profile consultation during overlapping time',
+          reason: `Sibling profile overlap ${runId}`,
         },
       }),
     ]);
 
     const statusCodes = [res1.statusCode, res2.statusCode].sort();
     expect(statusCodes).toEqual([201, 409]);
-
     const conflictResponse = res1.statusCode === 409 ? res1 : res2;
     expect(conflictResponse.body.error?.code).toBe('PATIENT_OVERLAPPING_APPOINTMENT');
   });
