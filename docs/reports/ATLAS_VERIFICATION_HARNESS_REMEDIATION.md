@@ -36,33 +36,50 @@
 
 ---
 
-## 2. Exact Files Changed
+## 2. Independent Code-Level Audit Fixes (Post-`6d45751`)
+
+1. **Compound Index Key Order (`scripts/atlasSafety.ts`):** Replaced `stableStringify` (which sorted object keys) with order-preserving `serializeOrderedKey` when matching `expected.key` against `actual.key` and detecting `_id`. `stableStringify` remains used for unordered `partialFilterExpression` comparison.
+2. **Malformed Percent-Encoding & Loopback Variants (`scripts/atlasSafety.ts`):** Wrapped `decodeURIComponent` in `try/catch` inside `extractDbNameFromMongoUri` so malformed paths return `INVALID` instead of throwing `URIError`. Rejected trailing-dot host variants (e.g., `localhost.`) and expanded IPv6 loopback (`0:0:0:0:0:0:0:1`, `[0:0:0:0:0:0:0:1]`).
+3. **Uninspected Index Options Disclosed (`scripts/atlasSafety.ts`):** Exported `UNINSPECTED_INDEX_OPTIONS` (`collation`, `hidden`, `wildcardProjection`, `default_language`) and attached it to each `CollectionIndexReport`. These options are not declared by project Mongoose schemas and are explicitly documented as uncompared.
+4. **Cleanup Error & Result Preservation (`scripts/verify-db.ts`):** Added `cleanupOut` holder and combined `primaryError.message | CLEANUP_FAILED: ...` throwing so primary assertion failures never hide cleanup failures or drop `VerifyDatabaseResult.cleanup`.
+5. **Transaction Session Finalizer (`scripts/verify-db.ts`):** Wrapped `startTransaction()` / `assertAtlas(...)` / `abortTransaction()` in `try/finally` so `abortTransaction()` and `endSession()` always run on failure.
+6. **Endpoint Warnings Surfaced (`scripts/verify-db.ts`):** Included `endpointClassification`, `validationScope`, and `warnings` on `VerifyDatabaseResult`.
+7. **Partial Setup Cleanup Error Preservation (`tests/integration/booking-concurrency-replica.test.ts`):** Combined `cleanupErr.message` into the thrown `beforeAll` error message when both setup and partial cleanup fail.
+
+---
+
+## 3. Exact Files Changed
 
 - `scripts/atlasSafety.ts`
+- `scripts/verify-db.ts`
 - `tests/integration/booking-concurrency-replica.test.ts`
 - `tests/unit/atlas-harness-safety.test.ts`
 - `docs/reports/ATLAS_VERIFICATION_HARNESS_REMEDIATION.md`
 
 ---
 
-## 3. Offline Verification & Test Results
+## 4. Offline Verification & Test Results
 
-Executed **only** isolated offline checks:
-- `npx vitest run tests/unit/atlas-harness-safety.test.ts` — 16 deterministic unit tests covering:
-  - Live opt-in false + `MONGODB_URI` present => `SKIPPED`, 0 connects
-  - Live opt-in false + `MONGODB_TEST_URI` present => `SKIPPED`, 0 connects
-  - Live opt-in true + URI absent => fail closed, 0 connects
-  - Live opt-in true + invalid/local URI => fail closed, 0 connects
-  - Live opt-in true + wrong connected DB => `CONNECTED_DB_REJECTED` before writes
-  - Live opt-in true + non-replica topology => fail closed
-  - Missing/placeholder/loopback/wrong-DB URI rejection
-  - `ATLAS_HOST_CANDIDATE` vs `REMOTE_MONGODB_NON_ATLAS_HOST` classification honesty
-  - Non-zero CLI exit on connection failure and live assertion failure
-  - Read-only index inspection never invoking `syncIndexes()`, `dropIndexes()`, `dropIndex()`, `createIndexes()`, or `init()`
-  - Unexpected-index `FAIL` policy enforced consistently with `assertIndexReportsValid()`
-  - All 4 schema options (`unique`, `sparse`, `partialFilterExpression`, `expireAfterSeconds`) mismatch detection
-  - Ordered synthetic cleanup and parent deferral on failure
-  - Source guard verifying opt-in precedes URI inspection and zero destructive calls
+Executed **only** isolated offline checks (no live DB, no `npm test`, no `verify-db.ts`, no `booking-concurrency-replica.test.ts`):
+- `npx vitest run tests/unit/atlas-harness-safety.test.ts` — 19 deterministic tests:
+  - **18 behavioural unit tests** (1a–1f, 2–10, 12–14):
+    - Live opt-in false + `MONGODB_URI` present => `SKIPPED`, 0 connects
+    - Live opt-in false + `MONGODB_TEST_URI` present => `SKIPPED`, 0 connects
+    - Live opt-in true + URI absent => fail closed, 0 connects
+    - Live opt-in true + invalid/local URI => fail closed, 0 connects
+    - Live opt-in true + wrong connected DB => `CONNECTED_DB_REJECTED` before writes
+    - Live opt-in true + non-replica topology => fail closed
+    - Missing/placeholder/loopback/wrong-DB/malformed-percent-encoding/trailing-dot/expanded-IPv6 URI rejection
+    - `ATLAS_HOST_CANDIDATE` vs `REMOTE_MONGODB_NON_ATLAS_HOST` classification honesty
+    - Non-zero CLI exit on connection failure, live assertion failure, and `endpointClassification`/`warnings` surfacing
+    - Transaction session aborted & ended in `finally` when `startTransaction()` throws
+    - Read-only index inspection never invoking `syncIndexes()`, `dropIndexes()`, `dropIndex()`, `createIndexes()`, or `init()`
+    - Unexpected-index `FAIL` policy enforced consistently with `assertIndexReportsValid()`
+    - Compound index key order enforcement (`{ hospitalId: 1, doctorId: 1 }` ≠ `{ doctorId: 1, hospitalId: 1 }`)
+    - All 4 schema options (`unique`, `sparse`, `partialFilterExpression`, `expireAfterSeconds`) mismatch detection
+    - Ordered synthetic cleanup and parent deferral on failure
+  - **1 source-text guard test** (11): verifies opt-in precedes URI inspection and zero destructive calls in `booking-concurrency-replica.test.ts`.
+  - **Import note:** `tests/unit/atlas-harness-safety.test.ts` imports `scripts/verify-db.ts`, which transitively loads `src/server/config/env.ts` (`dotenv.config()` into `process.env` in memory only — no `.env` printing, no MongoDB connection; `verify-db.ts` CLI runner is guarded by `process.argv[1]?.endsWith('verify-db.ts')`).
 - `npm run typecheck`
 - `npm run format:check`
 - `npm run build`
@@ -70,10 +87,10 @@ Executed **only** isolated offline checks:
 
 ---
 
-## 4. Safety Confirmations & Remaining Limitations
+## 5. Safety Confirmations & Remaining Limitations
 
 - **NO MongoDB connection was attempted** (Atlas or local).
 - **NO database writes, index mutations, or seeding occurred.**
 - **`.env` was NOT inspected, printed, or modified.**
 - **Pre-existing untracked files preserved untouched:** `DAYS_13_18_REMEDIATION_AUDIT_SOURCE.txt` and `docs/reports/DAYS_13_TO_18_INDEPENDENT_AUDIT_REPORT.md`.
-- **Remaining limitations:** Live Atlas connectivity, actual `medcorehms_verify` index parity, replica-set transactions, and Days 13–23 live Atlas checks remain **NOT VERIFIED** until the user initiates live verification.
+- **Remaining limitations:** Live Atlas connectivity, actual `medcorehms_verify` index parity, replica-set transactions, and Days 13–23 live Atlas checks remain **NOT VERIFIED** until the user initiates live verification. Offline tests do not prove Atlas connectivity, provider identity, index parity, or replica-set transaction support.

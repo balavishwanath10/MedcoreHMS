@@ -44,6 +44,7 @@ export interface CollectionIndexReport {
   mismatchedIndexes: IndexIssue[];
   unexpectedIndexes: Array<{ name?: string; key: Record<string, unknown> }>;
   comparedOptions: readonly string[];
+  uninspectedOptions?: readonly string[];
 }
 
 export interface CleanupTarget {
@@ -65,7 +66,26 @@ export const COMPARED_INDEX_OPTIONS = [
   'expireAfterSeconds',
 ] as const;
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
+/**
+ * MongoDB index options intentionally NOT compared by this verifier because
+ * they are not declared by the project's Mongoose schemas.
+ */
+export const UNINSPECTED_INDEX_OPTIONS = [
+  'collation',
+  'hidden',
+  'wildcardProjection',
+  'default_language',
+] as const;
+
+const LOOPBACK_HOSTS = new Set([
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '[::1]',
+  '0:0:0:0:0:0:0:1',
+  '[0:0:0:0:0:0:0:1]',
+  '0.0.0.0',
+]);
 
 function extractHostsFromMongoUri(uri: string): string[] {
   const withoutScheme = uri.replace(/^mongodb(\+srv)?:\/\//i, '');
@@ -87,16 +107,22 @@ function extractHostsFromMongoUri(uri: string): string[] {
     });
 }
 
-function extractDbNameFromMongoUri(uri: string): string | undefined {
+function extractDbNameFromMongoUri(
+  uri: string,
+): { ok: true; dbName?: string } | { ok: false; reason: string } {
   const withoutScheme = uri.replace(/^mongodb(\+srv)?:\/\//i, '');
   const withoutCreds = withoutScheme.includes('@')
     ? withoutScheme.slice(withoutScheme.lastIndexOf('@') + 1)
     : withoutScheme;
   const slashIdx = withoutCreds.indexOf('/');
-  if (slashIdx === -1) return undefined;
+  if (slashIdx === -1) return { ok: true, dbName: undefined };
   const pathPart = withoutCreds.slice(slashIdx + 1).split('?')[0]?.trim();
-  if (!pathPart) return undefined;
-  return decodeURIComponent(pathPart);
+  if (!pathPart) return { ok: true, dbName: undefined };
+  try {
+    return { ok: true, dbName: decodeURIComponent(pathPart) };
+  } catch {
+    return { ok: false, reason: 'MONGODB_URI contains malformed percent-encoding in database path.' };
+  }
 }
 
 function isAtlasHostDomain(host: string): boolean {
@@ -173,11 +199,12 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   }
 
   for (const host of hosts) {
+    const normalizedHost = host.replace(/\.+$/, '');
     if (
-      LOOPBACK_HOSTS.has(host) ||
-      host.startsWith('127.') ||
-      host.endsWith('.local') ||
-      host === 'host.docker.internal'
+      LOOPBACK_HOSTS.has(normalizedHost) ||
+      normalizedHost.startsWith('127.') ||
+      normalizedHost.endsWith('.local') ||
+      normalizedHost === 'host.docker.internal'
     ) {
       return {
         valid: false,
@@ -189,7 +216,17 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
     }
   }
 
-  const dbName = extractDbNameFromMongoUri(trimmed);
+  const dbExtract = extractDbNameFromMongoUri(trimmed);
+  if (!dbExtract.ok) {
+    return {
+      valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
+      reason: dbExtract.reason,
+    };
+  }
+  const dbName = dbExtract.dbName;
   if (!dbName) {
     return {
       valid: false,
@@ -302,6 +339,14 @@ function stableStringify(obj: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(rec[k])}`).join(',')}}`;
 }
 
+/**
+ * Serializes a MongoDB index key specification while preserving field order.
+ * Compound index key order is significant in MongoDB: { a: 1, b: 1 } !== { b: 1, a: 1 }.
+ */
+function serializeOrderedKey(keyObj: Record<string, unknown>): string {
+  return JSON.stringify(Object.entries(keyObj));
+}
+
 function normalizeExpectedSchemaIndexes(
   model: mongoose.Model<any>,
 ): Array<{ key: Record<string, unknown>; options: Record<string, unknown> }> {
@@ -381,9 +426,9 @@ export async function inspectCollectionIndexesReadOnly(
   const matchedActualNames = new Set<string>(['_id_']);
 
   for (const expected of expectedIndexes) {
-    const expectedKeyStr = stableStringify(expected.key);
+    const expectedKeyStr = serializeOrderedKey(expected.key);
     const matchingActual = actualIndexes.find(
-      (actual) => stableStringify(actual.key) === expectedKeyStr,
+      (actual) => serializeOrderedKey(actual.key) === expectedKeyStr,
     );
 
     if (!matchingActual) {
@@ -392,7 +437,7 @@ export async function inspectCollectionIndexesReadOnly(
         collectionName,
         expectedKey: expected.key,
         expectedOptions: expected.options,
-        reason: `Required index missing on collection '${collectionName}' (${expectedKeyStr})`,
+        reason: `Required index missing on collection '${collectionName}' (${JSON.stringify(expected.key)})`,
       });
       continue;
     }
@@ -448,7 +493,7 @@ export async function inspectCollectionIndexesReadOnly(
   const unexpectedIndexes = actualIndexes
     .filter((idx) => {
       if (idx.name && matchedActualNames.has(idx.name)) return false;
-      if (stableStringify(idx.key) === '{"_id":1}') return false;
+      if (serializeOrderedKey(idx.key) === '[["_id",1]]') return false;
       return true;
     })
     .map((idx) => ({ name: idx.name, key: idx.key }));
@@ -468,6 +513,7 @@ export async function inspectCollectionIndexesReadOnly(
     mismatchedIndexes,
     unexpectedIndexes,
     comparedOptions: COMPARED_INDEX_OPTIONS,
+    uninspectedOptions: UNINSPECTED_INDEX_OPTIONS,
   };
 }
 

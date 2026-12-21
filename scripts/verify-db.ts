@@ -31,6 +31,9 @@ export interface VerifyDatabaseResult {
   success: boolean;
   liveDbConnected: boolean;
   databaseName?: string;
+  endpointClassification?: string;
+  validationScope?: string;
+  warnings?: string[];
   modelsRegistered: boolean;
   schemaValidationVerified: boolean;
   indexInspectionPassed: boolean;
@@ -85,6 +88,7 @@ export async function runReadOnlyIndexAudit(): Promise<CollectionIndexReport[]> 
 async function runAtlasSyntheticVerification(
   counter: AssertionCounter,
   indexReportsOut: CollectionIndexReport[],
+  cleanupOut?: { result?: CleanupResult },
 ): Promise<CleanupResult> {
   const assertAtlas = createAssertionHelper(counter);
   const runId = `atlas-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -138,14 +142,20 @@ async function runAtlasSyntheticVerification(
       'Step 2: Transaction Session Creation',
       'Failed to create Mongoose session',
     );
-    testSession.startTransaction();
-    assertAtlas(
-      testSession.inTransaction(),
-      'Step 2: Active Transaction State',
-      'Session is not in active transaction',
-    );
-    await testSession.abortTransaction();
-    await testSession.endSession();
+    try {
+      testSession.startTransaction();
+      assertAtlas(
+        testSession.inTransaction(),
+        'Step 2: Active Transaction State',
+        'Session is not in active transaction',
+      );
+      await testSession.abortTransaction();
+    } finally {
+      if (testSession.inTransaction()) {
+        await testSession.abortTransaction().catch(() => undefined);
+      }
+      await testSession.endSession().catch(() => undefined);
+    }
 
     // Step 3: Strictly read-only index inspection (NO syncIndexes, NO init, NO dropIndexes)
     logger.info('Step 3: Performing strictly read-only collection index inspection...', { runId });
@@ -658,6 +668,7 @@ async function runAtlasSyntheticVerification(
       };
 
       cleanupResult = await runVerifiedSyntheticCleanup(dependentTargets, parentTarget);
+      if (cleanupOut) cleanupOut.result = cleanupResult;
       if (!cleanupResult.ok) {
         logger.error('Synthetic cleanup FAILED — diagnostic info preserved', {
           runId,
@@ -668,6 +679,15 @@ async function runAtlasSyntheticVerification(
     }
   }
 
+  if (cleanupOut && !cleanupOut.result) {
+    cleanupOut.result = cleanupResult;
+  }
+
+  if (primaryError && !cleanupResult.ok) {
+    throw new Error(
+      `${primaryError.message} | CLEANUP_FAILED: ${cleanupResult.errors.join('; ')}`,
+    );
+  }
   if (primaryError) {
     throw primaryError;
   }
@@ -748,6 +768,9 @@ export async function verifyDatabaseFoundation(options?: {
     return {
       success: false,
       liveDbConnected: false,
+      endpointClassification: uriCheck.endpointClassification,
+      validationScope: uriCheck.validationScope,
+      warnings: uriCheck.warnings,
       modelsRegistered,
       schemaValidationVerified,
       indexInspectionPassed: false,
@@ -762,6 +785,7 @@ export async function verifyDatabaseFoundation(options?: {
   let liveDbConnected = false;
   let databaseName: string | undefined;
   let cleanup: CleanupResult | undefined;
+  const cleanupOut: { result?: CleanupResult } = {};
 
   try {
     await mongoose.connect(explicitUri!, {
@@ -779,7 +803,7 @@ export async function verifyDatabaseFoundation(options?: {
     assertConnectedVerifyDbName(databaseName);
     liveDbConnected = true;
 
-    cleanup = await runAtlasSyntheticVerification(counter, indexReports);
+    cleanup = await runAtlasSyntheticVerification(counter, indexReports, cleanupOut);
 
     const indexInspectionPassed =
       indexReports.length > 0 && indexReports.every((r) => r.status === 'PASS');
@@ -796,6 +820,9 @@ export async function verifyDatabaseFoundation(options?: {
       success,
       liveDbConnected,
       databaseName,
+      endpointClassification: uriCheck.endpointClassification,
+      validationScope: uriCheck.validationScope,
+      warnings: uriCheck.warnings,
       modelsRegistered,
       schemaValidationVerified,
       indexInspectionPassed,
@@ -810,6 +837,9 @@ export async function verifyDatabaseFoundation(options?: {
       success: false,
       liveDbConnected,
       databaseName,
+      endpointClassification: uriCheck.endpointClassification,
+      validationScope: uriCheck.validationScope,
+      warnings: uriCheck.warnings,
       modelsRegistered,
       schemaValidationVerified,
       indexInspectionPassed:
@@ -817,7 +847,7 @@ export async function verifyDatabaseFoundation(options?: {
       indexReports,
       atlasAssertionsRan: counter.ran,
       atlasAssertionsPassed: counter.passed,
-      cleanup,
+      cleanup: cleanup ?? cleanupOut.result,
       error: err instanceof Error ? err.message : String(err),
       modelDetails,
     };

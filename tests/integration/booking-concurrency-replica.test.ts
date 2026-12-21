@@ -305,13 +305,18 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       });
     } catch (setupErr: any) {
       // Trigger verified cleanup of any partially created synthetic records
+      let cleanupErrorMessage: string | undefined;
       await cleanupTestTenant().catch((cleanupErr) => {
-        console.error('Partial setup cleanup failed:', cleanupErr.message);
+        cleanupErrorMessage = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        console.error('Partial setup cleanup failed:', cleanupErrorMessage);
       });
+      const combinedMessage = cleanupErrorMessage
+        ? `${setupErr.message} | CLEANUP_FAILED: ${cleanupErrorMessage}`
+        : setupErr.message;
       if (isLiveRequested) {
-        throw new Error(`FAIL: Real replica set setup failed: ${setupErr.message}`);
+        throw new Error(`FAIL: Real replica set setup failed: ${combinedMessage}`);
       }
-      console.warn('Real replica set setup failed or skipped:', setupErr.message);
+      console.warn('Real replica set setup failed or skipped:', combinedMessage);
     }
   });
 

@@ -405,4 +405,110 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
     expect(src).toContain('prepareReplicaTestConnection(');
     expect(src).not.toMatch(/\.syncIndexes\s*\(|\.dropIndexes\s*\(|\.dropDatabase\s*\(|\.init\s*\(/);
   });
+
+  // ---------------------------------------------------------------------------
+  // Final code-level audit regression tests
+  // ---------------------------------------------------------------------------
+  it('12. rejects malformed percent-encoding and trailing-dot/expanded IPv6 loopback hosts without throwing', () => {
+    const malformed = validateAtlasVerifyUri('mongodb+srv://u:p@cluster0.test.mongodb.net/%E0%A4%A');
+    expect(malformed.valid).toBe(false);
+    expect(malformed.endpointClassification).toBe('INVALID');
+    expect(malformed.reason).toContain('percent-encoding');
+
+    const trailingDot = validateAtlasVerifyUri('mongodb://localhost.:27017/medcorehms_verify');
+    expect(trailingDot.valid).toBe(false);
+    expect(trailingDot.endpointClassification).toBe('INVALID');
+
+    const expandedIpv6 = validateAtlasVerifyUri(
+      'mongodb://[0:0:0:0:0:0:0:1]:27017/medcorehms_verify',
+    );
+    expect(expandedIpv6.valid).toBe(false);
+    expect(expandedIpv6.endpointClassification).toBe('INVALID');
+  });
+
+  it('13. enforces compound index key order during read-only index inspection', async () => {
+    const fakeModel: any = {
+      schema: {
+        indexes: () => [[{ hospitalId: 1, doctorId: 1 }, {}]],
+        paths: {},
+      },
+      collection: {
+        name: 'appointments',
+        indexes: vi.fn().mockResolvedValue([
+          { name: '_id_', key: { _id: 1 } },
+          { name: 'reversed_idx', key: { doctorId: 1, hospitalId: 1 } },
+        ]),
+      },
+    };
+
+    const report = await inspectCollectionIndexesReadOnly('Appointment', fakeModel);
+    expect(report.status).toBe('FAIL');
+    expect(report.missingIndexes).toHaveLength(1);
+    expect(report.unexpectedIndexes).toEqual([
+      { name: 'reversed_idx', key: { doctorId: 1, hospitalId: 1 } },
+    ]);
+    expect(report.uninspectedOptions).toContain('collation');
+    expect(() => assertIndexReportsValid([report])).toThrow(/INDEX_INSPECTION_FAILED/);
+  });
+
+  it('14. surfaces endpoint classification/warnings and closes session on transaction start failure', async () => {
+    const endSession = vi.fn().mockResolvedValue(undefined);
+    const abortTransaction = vi.fn().mockResolvedValue(undefined);
+    const fakeSession: any = {
+      startTransaction: vi.fn(() => {
+        throw new Error('txn start failed');
+      }),
+      inTransaction: vi.fn(() => true),
+      abortTransaction,
+      endSession,
+    };
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const originalNameDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const originalDbDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'db');
+
+    const connectSpy = vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as any);
+    const sessionSpy = vi.spyOn(mongoose, 'startSession').mockResolvedValue(fakeSession);
+    const disconnectSpy = vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
+
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    Object.defineProperty(mongoose.connection, 'name', {
+      value: 'medcorehms_verify',
+      configurable: true,
+    });
+    Object.defineProperty(mongoose.connection, 'db', {
+      value: {
+        admin: () => ({ command: vi.fn().mockResolvedValue({ setName: 'rs0' }) }),
+      },
+      configurable: true,
+    });
+
+    try {
+      const { exitCode, result } = await runVerifyCli(
+        'mongodb://db.example.org:27017/medcorehms_verify',
+      );
+      expect(exitCode).toBe(1);
+      expect(result.success).toBe(false);
+      expect(result.endpointClassification).toBe('REMOTE_MONGODB_NON_ATLAS_HOST');
+      expect(result.validationScope).toBe('REMOTE_ENDPOINT_SYNTAX_ONLY');
+      expect(result.warnings?.length).toBeGreaterThan(0);
+      expect(result.error).toContain('txn start failed');
+      expect(result.cleanup?.ok).toBe(true);
+      expect(abortTransaction).toHaveBeenCalledTimes(1);
+      expect(endSession).toHaveBeenCalledTimes(1);
+    } finally {
+      connectSpy.mockRestore();
+      sessionSpy.mockRestore();
+      disconnectSpy.mockRestore();
+      if (originalDescriptor) {
+        Object.defineProperty(mongoose.connection, 'readyState', originalDescriptor);
+      }
+      if (originalNameDescriptor) {
+        Object.defineProperty(mongoose.connection, 'name', originalNameDescriptor);
+      }
+      if (originalDbDescriptor) {
+        Object.defineProperty(mongoose.connection, 'db', originalDbDescriptor);
+      }
+    }
+  });
 });
