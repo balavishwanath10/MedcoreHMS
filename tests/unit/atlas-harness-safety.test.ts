@@ -46,6 +46,18 @@ import {
 import { verifyDatabaseFoundation, runVerifyCli } from '../../scripts/verify-db.js';
 import { Appointment } from '../../src/server/models/Appointment.js';
 
+function restorePropertyDescriptor(
+  target: object,
+  prop: string,
+  descriptor: PropertyDescriptor | undefined,
+): void {
+  if (descriptor) {
+    Object.defineProperty(target, prop, descriptor);
+  } else {
+    delete (target as Record<string, unknown>)[prop];
+  }
+}
+
 describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -232,26 +244,40 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
   });
 
   it('5. cannot produce exitCode 0 when live assertion fails', async () => {
-    vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as any);
-    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
-    Object.defineProperty(mongoose.connection, 'name', {
-      value: REQUIRED_VERIFY_DB_NAME,
-      configurable: true,
-    });
-    Object.defineProperty(mongoose.connection, 'db', {
-      value: { admin: () => ({ command: vi.fn().mockResolvedValue({}) }) },
-      configurable: true,
-    });
-    vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
+    const originalReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const originalName = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const originalDb = Object.getOwnPropertyDescriptor(mongoose.connection, 'db');
 
-    const { exitCode, result } = await runVerifyCli(
-      `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
-    );
-    expect(exitCode).toBe(1);
-    expect(result.success).toBe(false);
-    expect(result.atlasAssertionsRan).toBeGreaterThan(0);
-    expect(result.atlasAssertionsPassed).toBeLessThan(result.atlasAssertionsRan);
-    Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+    let connectSpy: { mockRestore: () => void } | undefined;
+    let disconnectSpy: { mockRestore: () => void } | undefined;
+
+    try {
+      connectSpy = vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as any);
+      disconnectSpy = vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'name', {
+        value: REQUIRED_VERIFY_DB_NAME,
+        configurable: true,
+      });
+      Object.defineProperty(mongoose.connection, 'db', {
+        value: { admin: () => ({ command: vi.fn().mockResolvedValue({}) }) },
+        configurable: true,
+      });
+
+      const { exitCode, result } = await runVerifyCli(
+        `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
+      );
+      expect(exitCode).toBe(1);
+      expect(result.success).toBe(false);
+      expect(result.atlasAssertionsRan).toBeGreaterThan(0);
+      expect(result.atlasAssertionsPassed).toBeLessThan(result.atlasAssertionsRan);
+    } finally {
+      connectSpy?.mockRestore();
+      disconnectSpy?.mockRestore();
+      restorePropertyDescriptor(mongoose.connection, 'readyState', originalReadyState);
+      restorePropertyDescriptor(mongoose.connection, 'name', originalName);
+      restorePropertyDescriptor(mongoose.connection, 'db', originalDb);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -492,27 +518,31 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
       endSession,
     };
 
-    const originalDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
-    const originalNameDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
-    const originalDbDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, 'db');
+    const originalReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const originalName = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const originalDb = Object.getOwnPropertyDescriptor(mongoose.connection, 'db');
 
-    const connectSpy = vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as any);
-    const sessionSpy = vi.spyOn(mongoose, 'startSession').mockResolvedValue(fakeSession);
-    const disconnectSpy = vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
-
-    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
-    Object.defineProperty(mongoose.connection, 'name', {
-      value: 'medcorehms_verify',
-      configurable: true,
-    });
-    Object.defineProperty(mongoose.connection, 'db', {
-      value: {
-        admin: () => ({ command: vi.fn().mockResolvedValue({ setName: 'rs0' }) }),
-      },
-      configurable: true,
-    });
+    let connectSpy: { mockRestore: () => void } | undefined;
+    let sessionSpy: { mockRestore: () => void } | undefined;
+    let disconnectSpy: { mockRestore: () => void } | undefined;
 
     try {
+      connectSpy = vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as any);
+      sessionSpy = vi.spyOn(mongoose, 'startSession').mockResolvedValue(fakeSession);
+      disconnectSpy = vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
+
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'name', {
+        value: 'medcorehms_verify',
+        configurable: true,
+      });
+      Object.defineProperty(mongoose.connection, 'db', {
+        value: {
+          admin: () => ({ command: vi.fn().mockResolvedValue({ setName: 'rs0' }) }),
+        },
+        configurable: true,
+      });
+
       const { exitCode, result } = await runVerifyCli(
         'mongodb://db.example.org:27017/medcorehms_verify',
       );
@@ -526,18 +556,12 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
       expect(abortTransaction).toHaveBeenCalledTimes(1);
       expect(endSession).toHaveBeenCalledTimes(1);
     } finally {
-      connectSpy.mockRestore();
-      sessionSpy.mockRestore();
-      disconnectSpy.mockRestore();
-      if (originalDescriptor) {
-        Object.defineProperty(mongoose.connection, 'readyState', originalDescriptor);
-      }
-      if (originalNameDescriptor) {
-        Object.defineProperty(mongoose.connection, 'name', originalNameDescriptor);
-      }
-      if (originalDbDescriptor) {
-        Object.defineProperty(mongoose.connection, 'db', originalDbDescriptor);
-      }
+      connectSpy?.mockRestore();
+      sessionSpy?.mockRestore();
+      disconnectSpy?.mockRestore();
+      restorePropertyDescriptor(mongoose.connection, 'readyState', originalReadyState);
+      restorePropertyDescriptor(mongoose.connection, 'name', originalName);
+      restorePropertyDescriptor(mongoose.connection, 'db', originalDb);
     }
   });
 
