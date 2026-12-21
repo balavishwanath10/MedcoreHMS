@@ -61,8 +61,8 @@
 ## 4. Offline Verification & Test Results
 
 Executed **only** isolated offline checks (no live DB, no `npm test`, no `verify-db.ts`, no `booking-concurrency-replica.test.ts`):
-- `npx vitest run tests/unit/atlas-harness-safety.test.ts` — 19 deterministic tests:
-  - **18 behavioural unit tests** (1a–1f, 2–10, 12–14):
+- `npx vitest run tests/unit/atlas-harness-safety.test.ts` — 20 deterministic tests:
+  - **19 behavioural unit tests** (1a–1f, 2–10, 12–15):
     - Live opt-in false + `MONGODB_URI` present => `SKIPPED`, 0 connects
     - Live opt-in false + `MONGODB_TEST_URI` present => `SKIPPED`, 0 connects
     - Live opt-in true + URI absent => fail closed, 0 connects
@@ -78,8 +78,9 @@ Executed **only** isolated offline checks (no live DB, no `npm test`, no `verify
     - Compound index key order enforcement (`{ hospitalId: 1, doctorId: 1 }` ≠ `{ doctorId: 1, hospitalId: 1 }`)
     - All 4 schema options (`unique`, `sparse`, `partialFilterExpression`, `expireAfterSeconds`) mismatch detection
     - Ordered synthetic cleanup and parent deferral on failure
+    - **Complete `.env` & `dotenv` isolation (test 15):** Hoisted `vi.mock('dotenv', ...)` and `vi.mock('../../src/server/config/env.js', ...)` execute before `scripts/verify-db.ts` is imported, proving `dotenv.config()` call count is `0`, `env.MONGODB_URI` resolves to the synthetic mock (`mongodb://offline-mock.invalid:27017/offline_test`), `mongoose.connect` is never called, and `readyState` stays `0`.
   - **1 source-text guard test** (11): verifies opt-in precedes URI inspection and zero destructive calls in `booking-concurrency-replica.test.ts`.
-  - **Import note:** `tests/unit/atlas-harness-safety.test.ts` imports `scripts/verify-db.ts`, which transitively loads `src/server/config/env.ts` (`dotenv.config()` into `process.env` in memory only — no `.env` printing, no MongoDB connection; `verify-db.ts` CLI runner is guarded by `process.argv[1]?.endsWith('verify-db.ts')`).
+  - **Production `env.ts` untouched:** `src/server/config/env.ts` retains full runtime `dotenv.config()` and Zod validation for production/CLI execution.
 - `npm run typecheck`
 - `npm run format:check`
 - `npm run build`

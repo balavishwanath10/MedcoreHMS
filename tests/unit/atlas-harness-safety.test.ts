@@ -1,7 +1,36 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import mongoose from 'mongoose';
 import fs from 'fs';
 import path from 'path';
+
+// Prevent ANY transitive dotenv.config() execution or .env file access when
+// importing scripts/verify-db.ts (which imports database.ts / app.ts / jwt.ts -> env.ts).
+const dotenvIsolation = vi.hoisted(() => ({ configCalls: 0 }));
+
+vi.mock('dotenv', () => {
+  const config = vi.fn(() => {
+    dotenvIsolation.configCalls += 1;
+    return { parsed: {} };
+  });
+  return {
+    default: { config },
+    config,
+  };
+});
+
+vi.mock('../../src/server/config/env.js', () => ({
+  env: {
+    NODE_ENV: 'test',
+    PORT: 5000,
+    CLIENT_URL: 'http://localhost:5173',
+    MONGODB_URI: 'mongodb://offline-mock.invalid:27017/offline_test',
+    JWT_ACCESS_SECRET: 'offline-test-access-secret-min-32-chars-long',
+    JWT_REFRESH_SECRET: 'offline-test-refresh-secret-min-32-chars-long',
+    REDIS_URL: undefined,
+  },
+}));
+
+import mongoose from 'mongoose';
+import { env } from '../../src/server/config/env.js';
 import {
   validateAtlasVerifyUri,
   assertConnectedVerifyDbName,
@@ -510,5 +539,19 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
         Object.defineProperty(mongoose.connection, 'db', originalDbDescriptor);
       }
     }
+  });
+
+  it('15. isolates unit suite from dotenv.config(), .env loading, and real MongoDB connections', async () => {
+    // Hoisted mocks replaced both 'dotenv' and 'src/server/config/env.js' before verify-db.ts loaded.
+    expect(dotenvIsolation.configCalls).toBe(0);
+    expect(env.MONGODB_URI).toBe('mongodb://offline-mock.invalid:27017/offline_test');
+
+    const connectSpy = vi.spyOn(mongoose, 'connect');
+    const result = await verifyDatabaseFoundation({ uri: '' });
+    expect(result.success).toBe(false);
+    expect(result.liveDbConnected).toBe(false);
+    expect(result.atlasAssertionsRan).toBe(0);
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(mongoose.connection.readyState).toBe(0);
   });
 });
