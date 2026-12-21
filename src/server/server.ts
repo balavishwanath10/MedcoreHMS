@@ -1,9 +1,12 @@
+import http from 'http';
 import { app } from './app.js';
 import { env } from './config/env.js';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
+import { socketService } from './services/socket.service.js';
+import { notificationQueueService } from './services/notificationQueue.service.js';
 
-let server: ReturnType<typeof app.listen> | null = null;
+let server: http.Server | null = null;
 
 async function startServer() {
   try {
@@ -15,6 +18,11 @@ async function startServer() {
     // Attempt database connection (does not crash if offline; logs status)
     await connectDatabase();
 
+    // Initialize BullMQ/Redis notification queues lazily if REDIS_URL is configured
+    await notificationQueueService.initialize().catch((queueErr: any) => {
+      logger.warn('Notification queue initialization deferred', { error: queueErr.message });
+    });
+
     // Recover pending scheduled appointment reminders following server start / restart
     try {
       const { reminderScheduler } = await import('./services/reminderScheduler.service.js');
@@ -25,7 +33,10 @@ async function startServer() {
       });
     }
 
-    server = app.listen(env.PORT, () => {
+    server = http.createServer(app);
+    socketService.initialize(server);
+
+    server.listen(env.PORT, () => {
       logger.info(`MedCoreHMS server listening on port ${env.PORT}`, {
         healthEndpoint: `http://localhost:${env.PORT}/api/health`,
         environment: env.NODE_ENV,
@@ -39,6 +50,9 @@ async function startServer() {
 
 async function gracefulShutdown(signal: string) {
   logger.info(`Received ${signal}. Initiating graceful shutdown...`);
+
+  await socketService.close().catch(() => undefined);
+  await notificationQueueService.close().catch(() => undefined);
 
   if (server) {
     server.close(async () => {

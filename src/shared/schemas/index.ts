@@ -749,3 +749,64 @@ export const paymentRecordSchema = z.object({
   idempotencyKey: z.string().trim().optional(),
   tpaClaim: tpaClaimSchema.optional(),
 });
+
+// ==========================================
+// Day 19: Notification System Schemas
+// ==========================================
+export const notificationTypes = [
+  'ACCOUNT_VERIFICATION',
+  'APPOINTMENT_CONFIRMED',
+  'APPOINTMENT_REMINDER_24H',
+  'APPOINTMENT_REMINDER_1H',
+  'APPOINTMENT_EMERGENCY',
+  'LAB_REPORT_APPROVED',
+  'PRESCRIPTION_READY',
+  'INVOICE_GENERATED',
+  'PAYMENT_RECEIVED',
+  'LOW_STOCK_ALERT',
+  'EXPIRY_ALERT',
+  'SYSTEM_ALERT',
+] as const;
+
+export const notificationChannels = ['IN_APP', 'EMAIL', 'SMS'] as const;
+
+export const notificationPriorities = ['LOW', 'NORMAL', 'HIGH', 'URGENT'] as const;
+
+export const notificationCreateSchema = z.object({
+  hospitalId: z.string().optional().nullable(),
+  recipientUserId: z.string().min(1, 'Recipient user ID is required'),
+  recipientEmail: z.string().trim().email('Invalid recipient email').optional(),
+  recipientPhone: z.string().trim().min(7, 'Invalid recipient phone').optional(),
+  recipientRole: z.enum(ALL_ROLES as [string, ...string[]]).optional(),
+  type: z.enum(notificationTypes),
+  title: z.string().trim().min(1, 'Notification title is required').max(200),
+  message: z.string().trim().min(1, 'Notification message is required').max(1000),
+  channels: z.array(z.enum(notificationChannels)).min(1).default(['IN_APP']),
+  priority: z.enum(notificationPriorities).default('NORMAL'),
+  idempotencyKey: z.string().trim().max(120).optional(),
+  metadata: z
+    .object({
+      entityType: z.string().max(60).optional(),
+      entityId: z.string().max(120).optional(),
+      actionUrl: z.string().max(255).optional(),
+    })
+    .optional(),
+});
+
+export const notificationQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  isRead: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+  type: z.enum(notificationTypes).optional(),
+  priority: z.enum(notificationPriorities).optional(),
+});
+
+export const paginationQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  sortBy: z.string().trim().max(50).optional(),
+  sortOrder: z.enum(['asc', 'desc']).default('desc'),
+});

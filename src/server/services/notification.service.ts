@@ -21,14 +21,129 @@ export interface DeliveryResult {
   error?: string;
 }
 
+export interface NotificationFanoutParams {
+  hospitalId?: string | null;
+  recipientUserId: string;
+  recipientEmail?: string;
+  recipientPhone?: string;
+  recipientRole?: string;
+  type:
+    | 'ACCOUNT_VERIFICATION'
+    | 'APPOINTMENT_CONFIRMED'
+    | 'APPOINTMENT_REMINDER_24H'
+    | 'APPOINTMENT_REMINDER_1H'
+    | 'APPOINTMENT_EMERGENCY'
+    | 'LAB_REPORT_APPROVED'
+    | 'PRESCRIPTION_READY'
+    | 'INVOICE_GENERATED'
+    | 'PAYMENT_RECEIVED'
+    | 'LOW_STOCK_ALERT'
+    | 'EXPIRY_ALERT'
+    | 'SYSTEM_ALERT';
+  title: string;
+  message: string;
+  channels: Array<'IN_APP' | 'EMAIL' | 'SMS'>;
+  priority?: 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Masks sensitive values (phone numbers, emails) before writing to logs.
+ */
+function maskPhone(phone: string): string {
+  return phone.replace(/\d(?=\d{4})/g, '*');
+}
+
+function getEmailDomain(email: string): string {
+  return email.split('@')[1] || 'unknown';
+}
+
 export const notificationService = {
   /**
-   * Safe email delivery abstraction using Nodemailer SMTP client.
-   * If SMTP is not configured, safely reports delivery unavailable without claiming success.
-   * When configured, authenticates and submits message to SMTP gateway.
-   * Returns sent: true only after the SMTP server accepts the message.
+   * Sends email via Resend REST API when RESEND_API_KEY is configured.
+   * Returns sent: true only after Resend accepts the email.
+   */
+  async sendEmailViaResend(options: EmailOptions): Promise<DeliveryResult> {
+    const apiKey = process.env.RESEND_API_KEY;
+    const from =
+      process.env.RESEND_FROM || process.env.SMTP_FROM || 'MedCoreHMS <no-reply@medcorehms.local>';
+
+    const isConfigured = Boolean(apiKey && apiKey.trim() !== '' && apiKey !== 'placeholder');
+    if (!isConfigured) {
+      return {
+        sent: false,
+        provider: 'RESEND_UNAVAILABLE',
+        reason: 'Resend API key absent or placeholder',
+      };
+    }
+
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from,
+          to: [options.to],
+          subject: options.subject,
+          text: options.text,
+          html: options.html,
+        }),
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        logger.error('Resend API rejected email delivery request', {
+          statusCode: response.status,
+          recipientDomain: getEmailDomain(options.to),
+        });
+        return {
+          sent: false,
+          provider: 'RESEND',
+          error: `Resend API returned status ${response.status}: ${errorText}`,
+        };
+      }
+
+      const data: any = await response.json();
+      logger.info('Email accepted for delivery by Resend', {
+        recipientDomain: getEmailDomain(options.to),
+        subject: options.subject,
+        messageId: data.id,
+      });
+
+      return {
+        sent: true,
+        provider: 'RESEND',
+        messageId: data.id,
+      };
+    } catch (resendErr: any) {
+      logger.error('Resend provider error during email delivery', {
+        error: resendErr.message,
+        recipientDomain: getEmailDomain(options.to),
+      });
+      return {
+        sent: false,
+        provider: 'RESEND',
+        error: resendErr.message,
+      };
+    }
+  },
+
+  /**
+   * Safe email delivery abstraction.
+   * Uses Resend API when RESEND_API_KEY is configured; otherwise falls back to Nodemailer SMTP.
+   * If neither provider is configured, safely reports delivery unavailable without claiming success.
+   * Returns sent: true only after the provider accepts the message.
    */
   async sendEmail(options: EmailOptions): Promise<DeliveryResult> {
+    const resendKey = process.env.RESEND_API_KEY;
+    if (resendKey && resendKey.trim() !== '' && resendKey !== 'placeholder') {
+      return this.sendEmailViaResend(options);
+    }
+
     const host = process.env.SMTP_HOST;
     const port = Number(process.env.SMTP_PORT) || 587;
     const user = process.env.SMTP_USER;
@@ -48,7 +163,7 @@ export const notificationService = {
       logger.warn(
         'Email notification unavailable: SMTP provider credentials absent or placeholder',
         {
-          recipientDomain: options.to.split('@')[1] || 'unknown',
+          recipientDomain: getEmailDomain(options.to),
           subject: options.subject,
         },
       );
@@ -132,7 +247,7 @@ export const notificationService = {
       logger.warn(
         'SMS notification unavailable: Twilio provider credentials absent or placeholder',
         {
-          maskedPhone: options.to.replace(/\d(?=\d{4})/g, '*'),
+          maskedPhone: maskPhone(options.to),
         },
       );
       return {

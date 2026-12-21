@@ -670,3 +670,63 @@ export interface IPaymentTransaction {
   createdAt?: string | Date;
   updatedAt?: string | Date;
 }
+
+// ==========================================
+// Day 19: Notification System Types
+// ==========================================
+export type NotificationType =
+  | 'ACCOUNT_VERIFICATION'
+  | 'APPOINTMENT_CONFIRMED'
+  | 'APPOINTMENT_REMINDER_24H'
+  | 'APPOINTMENT_REMINDER_1H'
+  | 'APPOINTMENT_EMERGENCY'
+  | 'LAB_REPORT_APPROVED'
+  | 'PRESCRIPTION_READY'
+  | 'INVOICE_GENERATED'
+  | 'PAYMENT_RECEIVED'
+  | 'LOW_STOCK_ALERT'
+  | 'EXPIRY_ALERT'
+  | 'SYSTEM_ALERT';
+
+export type NotificationChannel = 'IN_APP' | 'EMAIL' | 'SMS';
+
+export type NotificationPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
+
+export type NotificationDeliveryStatus = 'QUEUED' | 'DELIVERED' | 'FAILED' | 'UNAVAILABLE';
+
+export interface INotification {
+  _id?: string;
+  hospitalId?: string | null;
+  recipientUserId: string;
+  recipientRole?: UserRole;
+  type: NotificationType;
+  title: string;
+  message: string;
+  channel: NotificationChannel;
+  priority: NotificationPriority;
+  isRead: boolean;
+  readAt?: string | Date | null;
+  deliveryStatus: NotificationDeliveryStatus;
+  idempotencyKey?: string;
+  metadata?: {
+    entityType?: string;
+    entityId?: string;
+    actionUrl?: string;
+    [key: string]: unknown;
+  };
+  isDeleted: boolean;
+  createdAt?: string | Date;
+  updatedAt?: string | Date;
+}
+
+export interface IPaginatedResponse<T> {
+  items: T[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    hasNextPage: boolean;
+    hasPrevPage: boolean;
+  };
+}
