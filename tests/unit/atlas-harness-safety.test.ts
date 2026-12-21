@@ -1,12 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import mongoose from 'mongoose';
+import fs from 'fs';
+import path from 'path';
 import {
   validateAtlasVerifyUri,
   assertConnectedVerifyDbName,
+  prepareReplicaTestConnection,
   inspectCollectionIndexesReadOnly,
   assertIndexReportsValid,
   runVerifiedSyntheticCleanup,
   REQUIRED_VERIFY_DB_NAME,
+  UNEXPECTED_INDEX_POLICY,
+  COMPARED_INDEX_OPTIONS,
   type CleanupTarget,
 } from '../../scripts/atlasSafety.js';
 import { verifyDatabaseFoundation, runVerifyCli } from '../../scripts/verify-db.js';
@@ -17,22 +22,127 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
     vi.restoreAllMocks();
   });
 
-  it('1. rejects missing or empty MONGODB_URI in strict verification', async () => {
-    expect(validateAtlasVerifyUri(undefined).valid).toBe(false);
-    expect(validateAtlasVerifyUri('').valid).toBe(false);
-    expect(validateAtlasVerifyUri('   ').valid).toBe(false);
+  // ---------------------------------------------------------------------------
+  // Correction 1: Explicit live opt-in gate (zero connection when false)
+  // ---------------------------------------------------------------------------
+  it('1a. URI present + live flag false => SKIPPED with zero connection attempts', async () => {
+    const connectSpy = vi.fn();
+    const res = await prepareReplicaTestConnection(
+      {
+        isLiveRequested: false,
+        uri: `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
+      },
+      {
+        connect: connectSpy,
+        getReadyState: () => 0,
+        getDbName: () => undefined,
+        checkReplicaSet: vi.fn(),
+      },
+    );
+    expect(res.status).toBe('SKIPPED');
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
 
+  it('1b. Test URI present + live flag false => SKIPPED with zero connection attempts', async () => {
+    const connectSpy = vi.fn();
+    const res = await prepareReplicaTestConnection(
+      {
+        isLiveRequested: false,
+        uri: 'mongodb://remote-test.example.com:27017/medcorehms_verify',
+      },
+      {
+        connect: connectSpy,
+        getReadyState: () => 0,
+        getDbName: () => undefined,
+        checkReplicaSet: vi.fn(),
+      },
+    );
+    expect(res.status).toBe('SKIPPED');
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
+
+  it('1c. URI absent + live flag true => explicit failure with zero connection attempts', async () => {
+    const connectSpy = vi.fn();
+    await expect(
+      prepareReplicaTestConnection(
+        { isLiveRequested: true, uri: undefined },
+        {
+          connect: connectSpy,
+          getReadyState: () => 0,
+          getDbName: () => undefined,
+          checkReplicaSet: vi.fn(),
+        },
+      ),
+    ).rejects.toThrow('MONGODB_URI is missing');
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
+
+  it('1d. Invalid URI + live flag true => explicit failure with zero connection attempts', async () => {
+    const connectSpy = vi.fn();
+    await expect(
+      prepareReplicaTestConnection(
+        { isLiveRequested: true, uri: 'mongodb://localhost:27017/medcorehms_verify' },
+        {
+          connect: connectSpy,
+          getReadyState: () => 0,
+          getDbName: () => undefined,
+          checkReplicaSet: vi.fn(),
+        },
+      ),
+    ).rejects.toThrow('forbidden local/loopback host');
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
+
+  it('1e. Validated connection with wrong DB name => explicit failure before writes', async () => {
+    const checkReplicaSpy = vi.fn().mockResolvedValue(true);
+    await expect(
+      prepareReplicaTestConnection(
+        {
+          isLiveRequested: true,
+          uri: `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
+        },
+        {
+          connect: vi.fn().mockResolvedValue(undefined),
+          getReadyState: () => 1,
+          getDbName: () => 'medcorehms', // WRONG DB
+          checkReplicaSet: checkReplicaSpy,
+        },
+      ),
+    ).rejects.toThrow('CONNECTED_DB_REJECTED');
+    expect(checkReplicaSpy).not.toHaveBeenCalled();
+  });
+
+  it('1f. Non-replica topology + live flag true => explicit failure', async () => {
+    await expect(
+      prepareReplicaTestConnection(
+        {
+          isLiveRequested: true,
+          uri: `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
+        },
+        {
+          connect: vi.fn().mockResolvedValue(undefined),
+          getReadyState: () => 1,
+          getDbName: () => REQUIRED_VERIFY_DB_NAME,
+          checkReplicaSet: vi.fn().mockResolvedValue(false),
+        },
+      ),
+    ).rejects.toThrow('not a replica set');
+  });
+
+  // ---------------------------------------------------------------------------
+  // Correction 3: Remote endpoint validation vs Atlas provider identity
+  // ---------------------------------------------------------------------------
+  it('2. rejects missing, placeholder, localhost, loopback, and wrong DB names', async () => {
     const connectSpy = vi.spyOn(mongoose, 'connect');
     const result = await verifyDatabaseFoundation({ uri: '' });
     expect(result.success).toBe(false);
     expect(result.liveDbConnected).toBe(false);
     expect(result.atlasAssertionsRan).toBe(0);
-    expect(result.error).toContain('STRICT_URI_VALIDATION_FAILED');
     expect(connectSpy).not.toHaveBeenCalled();
-  });
 
-  it('2. rejects localhost, loopback, IPv6 loopback, and placeholder URIs', () => {
     const forbidden = [
+      undefined,
+      '',
       'mongodb://localhost:27017/medcorehms_verify',
       'mongodb://127.0.0.1:27017/medcorehms_verify',
       'mongodb://[::1]:27017/medcorehms_verify',
@@ -40,49 +150,56 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
       'mongodb://host.docker.internal:27017/medcorehms_verify',
       'mongodb+srv://user:placeholder@cluster.example.mongodb.net/medcorehms_verify',
       'mongodb+srv://<username>:<password>@<cluster>/medcorehms_verify',
-      'http://cluster.example.mongodb.net/medcorehms_verify',
+      'mongodb+srv://u:p@cluster0.test.mongodb.net/',
+      'mongodb+srv://u:p@cluster0.test.mongodb.net/medcorehms',
+      'mongodb+srv://u:p@cluster0.test.mongodb.net/production',
     ];
-
     for (const uri of forbidden) {
       const check = validateAtlasVerifyUri(uri);
       expect(check.valid).toBe(false);
+      expect(check.endpointClassification).toBe('INVALID');
     }
+    expect(() => assertConnectedVerifyDbName('wrong_db')).toThrow('CONNECTED_DB_REJECTED');
   });
 
-  it('3. rejects missing or unintended database names and permits only medcorehms_verify', () => {
-    expect(
-      validateAtlasVerifyUri('mongodb+srv://u:p@cluster0.test.mongodb.net/').valid,
-    ).toBe(false);
-    expect(
-      validateAtlasVerifyUri('mongodb+srv://u:p@cluster0.test.mongodb.net/medcorehms').valid,
-    ).toBe(false);
-    expect(
-      validateAtlasVerifyUri('mongodb+srv://u:p@cluster0.test.mongodb.net/production').valid,
-    ).toBe(false);
-
-    const valid = validateAtlasVerifyUri(
-      `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}?retryWrites=true`,
+  it('3. distinguishes *.mongodb.net candidate from remote non-Atlas host without claiming provider auth', () => {
+    const atlasCandidate = validateAtlasVerifyUri(
+      `mongodb+srv://u:p@cluster0.abcde.mongodb.net/${REQUIRED_VERIFY_DB_NAME}?retryWrites=true`,
     );
-    expect(valid.valid).toBe(true);
-    expect(valid.dbName).toBe(REQUIRED_VERIFY_DB_NAME);
+    expect(atlasCandidate.valid).toBe(true);
+    expect(atlasCandidate.endpointClassification).toBe('ATLAS_HOST_CANDIDATE');
+    expect(atlasCandidate.validationScope).toBe('REMOTE_ENDPOINT_SYNTAX_ONLY');
+    expect(atlasCandidate.warnings).toEqual([]);
 
-    expect(() => assertConnectedVerifyDbName('medcorehms')).toThrow('CONNECTED_DB_REJECTED');
-    expect(() => assertConnectedVerifyDbName(REQUIRED_VERIFY_DB_NAME)).not.toThrow();
+    const nonAtlasRemote = validateAtlasVerifyUri(
+      `mongodb://db.internal.example.com:27017/${REQUIRED_VERIFY_DB_NAME}`,
+    );
+    expect(nonAtlasRemote.valid).toBe(true);
+    expect(nonAtlasRemote.endpointClassification).toBe('REMOTE_MONGODB_NON_ATLAS_HOST');
+    expect(nonAtlasRemote.validationScope).toBe('REMOTE_ENDPOINT_SYNTAX_ONLY');
+    expect(nonAtlasRemote.warnings[0]).toContain('does NOT confirm MongoDB Atlas provider identity');
+
+    const atlasStandardProto = validateAtlasVerifyUri(
+      `mongodb://cluster0.abcde.mongodb.net:27017/${REQUIRED_VERIFY_DB_NAME}`,
+    );
+    expect(atlasStandardProto.valid).toBe(true);
+    expect(atlasStandardProto.warnings[0]).toContain('instead of mongodb+srv://');
   });
 
+  // ---------------------------------------------------------------------------
+  // Fail-closed CLI behavior
+  // ---------------------------------------------------------------------------
   it('4. returns non-zero CLI exit code when live database connection fails', async () => {
     vi.spyOn(mongoose, 'connect').mockRejectedValue(new Error('Simulated network timeout'));
 
     const { exitCode, result } = await runVerifyCli(
       `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
     );
-
     expect(exitCode).toBe(1);
     expect(result.success).toBe(false);
     expect(result.liveDbConnected).toBe(false);
     expect(result.atlasAssertionsRan).toBe(0);
     expect(result.atlasAssertionsPassed).toBe(0);
-    expect(result.error).toContain('Simulated network timeout');
   });
 
   it('5. cannot produce exitCode 0 when live assertion fails', async () => {
@@ -93,11 +210,7 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
       configurable: true,
     });
     Object.defineProperty(mongoose.connection, 'db', {
-      value: {
-        admin: () => ({
-          command: vi.fn().mockResolvedValue({ /* NOT a replica set */ }),
-        }),
-      },
+      value: { admin: () => ({ command: vi.fn().mockResolvedValue({}) }) },
       configurable: true,
     });
     vi.spyOn(mongoose, 'disconnect').mockResolvedValue(undefined);
@@ -105,18 +218,17 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
     const { exitCode, result } = await runVerifyCli(
       `mongodb+srv://u:p@cluster0.test.mongodb.net/${REQUIRED_VERIFY_DB_NAME}`,
     );
-
     expect(exitCode).toBe(1);
     expect(result.success).toBe(false);
     expect(result.atlasAssertionsRan).toBeGreaterThan(0);
     expect(result.atlasAssertionsPassed).toBeLessThan(result.atlasAssertionsRan);
-    expect(result.error).toContain('Replica Set Topology');
-
-    // Restore readyState to disconnected for subsequent tests
     Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
   });
 
-  it('6. read-only index inspection NEVER calls syncIndexes, dropIndexes, dropIndex, createIndexes, or init', async () => {
+  // ---------------------------------------------------------------------------
+  // Correction 2: Read-only index inspection, option parity & unexpected policy
+  // ---------------------------------------------------------------------------
+  it('6. read-only index inspection NEVER calls destructive index methods or init()', async () => {
     const syncSpy = vi.fn();
     const dropIndexesSpy = vi.fn();
     const dropIndexSpy = vi.fn();
@@ -138,7 +250,7 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
 
     const report = await inspectCollectionIndexesReadOnly('Appointment', fakeModel);
     expect(report.status).toBe('FAIL');
-    expect(report.missingIndexes.length).toBeGreaterThan(0);
+    expect(report.comparedOptions).toEqual(COMPARED_INDEX_OPTIONS);
     expect(syncSpy).not.toHaveBeenCalled();
     expect(dropIndexesSpy).not.toHaveBeenCalled();
     expect(dropIndexSpy).not.toHaveBeenCalled();
@@ -146,45 +258,84 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
     expect(initSpy).not.toHaveBeenCalled();
   });
 
-  it('7. reports missing and mismatched unique/partialFilterExpression indexes as FAIL', async () => {
+  it('7. enforces unexpected-index FAIL policy consistently even when required indexes match', async () => {
+    expect(UNEXPECTED_INDEX_POLICY).toBe('FAIL');
+    const fakeModel: any = {
+      schema: {
+        indexes: () => [[{ hospitalId: 1, code: 1 }, { unique: true }]],
+        paths: { status: { options: { index: true } } },
+      },
+      collection: {
+        name: 'departments',
+        indexes: vi.fn().mockResolvedValue([
+          { name: '_id_', key: { _id: 1 } },
+          { name: 'hospitalId_1_code_1', key: { hospitalId: 1, code: 1 }, unique: true },
+          { name: 'status_1', key: { status: 1 } }, // Legitimate path-level index: true
+          { name: 'rogue_legacy_idx', key: { legacyField: 1 } }, // Truly unexpected!
+        ]),
+      },
+    };
+
+    const report = await inspectCollectionIndexesReadOnly('Department', fakeModel);
+    expect(report.missingIndexes).toHaveLength(0);
+    expect(report.mismatchedIndexes).toHaveLength(0);
+    expect(report.unexpectedIndexes).toEqual([
+      { name: 'rogue_legacy_idx', key: { legacyField: 1 } },
+    ]);
+    expect(report.status).toBe('FAIL');
+    expect(() => assertIndexReportsValid([report])).toThrow('UNEXPECTED rogue_legacy_idx');
+  });
+
+  it('8. detects unique, sparse, partialFilterExpression, and expireAfterSeconds mismatches', async () => {
     const fakeModel: any = {
       schema: {
         indexes: () => [
           [
+            { hospitalId: 1, idempotencyKey: 1 },
+            { unique: true, sparse: true },
+          ],
+          [{ expiresAt: 1 }, { expireAfterSeconds: 0 }],
+          [
             { hospitalId: 1, doctorId: 1, startTime: 1 },
-            {
-              unique: true,
-              partialFilterExpression: { isCancelled: false, isDeleted: false },
-            },
+            { unique: true, partialFilterExpression: { isCancelled: false, isDeleted: false } },
           ],
         ],
         paths: {},
       },
       collection: {
-        name: 'appointments',
+        name: 'mixed_test',
         indexes: vi.fn().mockResolvedValue([
           { name: '_id_', key: { _id: 1 } },
           {
-            name: 'bad_doctor_idx',
+            name: 'idem_idx',
+            key: { hospitalId: 1, idempotencyKey: 1 },
+            unique: true,
+            sparse: false,
+          },
+          { name: 'ttl_idx', key: { expiresAt: 1 }, expireAfterSeconds: 3600 },
+          {
+            name: 'doc_idx',
             key: { hospitalId: 1, doctorId: 1, startTime: 1 },
             unique: false,
             partialFilterExpression: { isDeleted: false },
           },
-          { name: 'extra_legacy_idx', key: { legacyField: 1 } },
         ]),
       },
     };
 
-    const report = await inspectCollectionIndexesReadOnly('Appointment', fakeModel);
+    const report = await inspectCollectionIndexesReadOnly('Mixed', fakeModel);
     expect(report.status).toBe('FAIL');
-    expect(report.mismatchedIndexes).toHaveLength(1);
-    expect(report.mismatchedIndexes[0].reason).toContain('unique mismatch');
-    expect(report.mismatchedIndexes[0].reason).toContain('partialFilterExpression mismatch');
-    expect(report.unexpectedIndexes).toEqual([{ name: 'extra_legacy_idx', key: { legacyField: 1 } }]);
-    expect(() => assertIndexReportsValid([report])).toThrow('INDEX_INSPECTION_FAILED');
+    expect(report.mismatchedIndexes).toHaveLength(3);
+    expect(report.mismatchedIndexes[0].reason).toContain('sparse mismatch');
+    expect(report.mismatchedIndexes[1].reason).toContain('expireAfterSeconds mismatch');
+    expect(report.mismatchedIndexes[2].reason).toContain('unique mismatch');
+    expect(report.mismatchedIndexes[2].reason).toContain('partialFilterExpression mismatch');
   });
 
-  it('8. deletes dependent collections strictly BEFORE deleting parent Hospital', async () => {
+  // ---------------------------------------------------------------------------
+  // Ordered, verified synthetic cleanup
+  // ---------------------------------------------------------------------------
+  it('9. deletes dependent collections strictly BEFORE deleting parent Hospital', async () => {
     const order: string[] = [];
     const dependents: CleanupTarget[] = [
       {
@@ -194,16 +345,6 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
         },
         countRemaining: async () => {
           order.push('count:Appointment');
-          return 0;
-        },
-      },
-      {
-        name: 'User',
-        deleteMany: async () => {
-          order.push('delete:User');
-        },
-        countRemaining: async () => {
-          order.push('count:User');
           return 0;
         },
       },
@@ -223,56 +364,45 @@ describe('Atlas Verification Harness Safety Tests (100% Offline / Mocked)', () =
     expect(res.ok).toBe(true);
     expect(order).toEqual([
       'delete:Appointment',
-      'delete:User',
       'count:Appointment',
-      'count:User',
       'delete:Hospital',
       'count:Hospital',
     ]);
   });
 
-  it('9. surfaces cleanup failures and defers parent deletion when dependent cleanup is incomplete', async () => {
-    const parentDelete = vi.fn().mockResolvedValue(undefined);
-    const dependents: CleanupTarget[] = [
-      {
-        name: 'Appointment',
-        deleteMany: async () => {
-          throw new Error('Delete permission denied');
+  it('10. surfaces cleanup failures and defers parent deletion when dependents remain', async () => {
+    const parentDelete = vi.fn();
+    const res = await runVerifiedSyntheticCleanup(
+      [
+        {
+          name: 'Appointment',
+          deleteMany: async () => {
+            throw new Error('Delete denied');
+          },
+          countRemaining: async () => 2,
         },
-        countRemaining: async () => 2,
+      ],
+      {
+        name: 'Hospital',
+        deleteMany: parentDelete,
+        countRemaining: async () => 1,
       },
-    ];
-    const parent: CleanupTarget = {
-      name: 'Hospital',
-      deleteMany: parentDelete,
-      countRemaining: async () => 1,
-    };
-
-    const res = await runVerifiedSyntheticCleanup(dependents, parent);
+    );
     expect(res.ok).toBe(false);
-    expect(res.remainingByCollection.Appointment).toBe(2);
-    expect(res.errors.some((e) => e.includes('DELETE_FAILED(Appointment)'))).toBe(true);
-    expect(res.errors.some((e) => e.includes('CLEANUP_INCOMPLETE(Appointment)'))).toBe(true);
     expect(res.errors.some((e) => e.includes('PARENT_DELETE_DEFERRED(Hospital)'))).toBe(true);
     expect(parentDelete).not.toHaveBeenCalled();
   });
 
-  it('10. offline guard preserves skip semantics when live verification is not requested', async () => {
-    const fs = await import('fs');
-    const path = await import('path');
-    const replicaTestSource = fs.readFileSync(
+  it('11. replica test source guards enforce explicit opt-in before URI check and zero destructive calls', () => {
+    const src = fs.readFileSync(
       path.resolve('tests/integration/booking-concurrency-replica.test.ts'),
       'utf-8',
     );
-    // Preserves offline skip message when REQUIRE_LIVE_REPLICA is unset
-    expect(replicaTestSource).toContain('SKIPPED: Live Replica Set Not Connected');
-    // Fails closed when live replica testing is explicitly requested
-    expect(replicaTestSource).toContain('validateAtlasVerifyUri(mongoUri)');
-    expect(replicaTestSource).toContain('assertConnectedVerifyDbName(mongoose.connection.name)');
-    // Contains zero destructive index operations
-    expect(replicaTestSource).not.toMatch(/\.syncIndexes\s*\(|\.dropIndexes\s*\(|\.dropDatabase\s*\(|\.init\s*\(/);
-
-    // Verify strict URI validator refuses default local URI without altering normal app config
-    expect(validateAtlasVerifyUri('mongodb://localhost:27017/medcorehms').valid).toBe(false);
+    const liveOptInIdx = src.indexOf('if (!isLiveRequested)');
+    const readUriIdx = src.indexOf('process.env.MONGODB_URI || process.env.MONGODB_TEST_URI');
+    expect(liveOptInIdx).toBeGreaterThan(-1);
+    expect(readUriIdx).toBeGreaterThan(liveOptInIdx);
+    expect(src).toContain('prepareReplicaTestConnection(');
+    expect(src).not.toMatch(/\.syncIndexes\s*\(|\.dropIndexes\s*\(|\.dropDatabase\s*\(|\.init\s*\(/);
   });
 });

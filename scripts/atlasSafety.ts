@@ -2,10 +2,26 @@ import type mongoose from 'mongoose';
 
 export const REQUIRED_VERIFY_DB_NAME = 'medcorehms_verify';
 
+/**
+ * Explicit unexpected-index policy for this Atlas safety closeout:
+ * - Unexpected indexes cause collection report status = 'FAIL'
+ * - assertIndexReportsValid() throws with exact unexpected index names and key specs
+ * - No index is ever created, altered, or dropped automatically
+ */
+export const UNEXPECTED_INDEX_POLICY = 'FAIL' as const;
+
+export type EndpointClassification =
+  | 'ATLAS_HOST_CANDIDATE'
+  | 'REMOTE_MONGODB_NON_ATLAS_HOST'
+  | 'INVALID';
+
 export interface UriValidationResult {
   valid: boolean;
   dbName?: string;
   protocol?: 'mongodb+srv:' | 'mongodb:';
+  endpointClassification: EndpointClassification;
+  validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY';
+  warnings: string[];
   reason?: string;
 }
 
@@ -22,10 +38,12 @@ export interface CollectionIndexReport {
   modelName: string;
   collectionName: string;
   status: 'PASS' | 'FAIL';
+  unexpectedIndexPolicy: typeof UNEXPECTED_INDEX_POLICY;
   existingCount: number;
   missingIndexes: IndexIssue[];
   mismatchedIndexes: IndexIssue[];
   unexpectedIndexes: Array<{ name?: string; key: Record<string, unknown> }>;
+  comparedOptions: readonly string[];
 }
 
 export interface CleanupTarget {
@@ -39,6 +57,13 @@ export interface CleanupResult {
   remainingByCollection: Record<string, number>;
   errors: string[];
 }
+
+export const COMPARED_INDEX_OPTIONS = [
+  'unique',
+  'sparse',
+  'partialFilterExpression',
+  'expireAfterSeconds',
+] as const;
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
 
@@ -74,20 +99,32 @@ function extractDbNameFromMongoUri(uri: string): string | undefined {
   return decodeURIComponent(pathPart);
 }
 
+function isAtlasHostDomain(host: string): boolean {
+  return host.endsWith('.mongodb.net');
+}
+
 /**
- * Validates that MONGODB_URI is explicitly configured for strict Atlas verification:
- * - Must be present and non-placeholder
- * - Must use mongodb+srv:// or mongodb://
- * - Must NOT point to localhost / loopback / docker-local hosts
- * - Must target the exact permitted verification database name: medcorehms_verify
+ * Performs remote MongoDB endpoint syntax validation (NOT Atlas provider authentication).
  *
- * Never includes credentials or raw URI strings in error reasons.
+ * Enforces:
+ * - Non-empty, non-placeholder URI
+ * - mongodb+srv:// or mongodb:// scheme
+ * - Rejection of localhost, loopback, 0.0.0.0, .local, and host.docker.internal
+ * - Exact verification database name: medcorehms_verify
+ *
+ * Note: Passing this check does NOT prove the remote host is cryptographically authenticated
+ * as MongoDB Atlas; it only validates endpoint syntax and classifies *.mongodb.net hosts as
+ * ATLAS_HOST_CANDIDATE vs REMOTE_MONGODB_NON_ATLAS_HOST.
+ * Never includes credentials or raw URI strings in error reasons or warnings.
  */
 export function validateAtlasVerifyUri(uri: string | undefined): UriValidationResult {
   if (!uri || !uri.trim()) {
     return {
       valid: false,
-      reason: 'MONGODB_URI is missing or empty. Strict Atlas verification requires an explicit URI.',
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
+      reason: 'MONGODB_URI is missing or empty. Strict live verification requires an explicit URI.',
     };
   }
 
@@ -102,6 +139,9 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   ) {
     return {
       valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
       reason: 'MONGODB_URI contains placeholder values and cannot be used for live verification.',
     };
   }
@@ -114,6 +154,9 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   } else {
     return {
       valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
       reason: 'MONGODB_URI must use the mongodb+srv:// or mongodb:// scheme.',
     };
   }
@@ -122,6 +165,9 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   if (hosts.length === 0) {
     return {
       valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
       reason: 'MONGODB_URI does not contain a valid host.',
     };
   }
@@ -135,7 +181,10 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
     ) {
       return {
         valid: false,
-        reason: `MONGODB_URI targets a forbidden local/loopback host (${host}). Strict Atlas verification rejects local endpoints.`,
+        endpointClassification: 'INVALID',
+        validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+        warnings: [],
+        reason: `MONGODB_URI targets a forbidden local/loopback host (${host}). Strict remote endpoint validation rejects local endpoints.`,
       };
     }
   }
@@ -144,6 +193,9 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   if (!dbName) {
     return {
       valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
       reason: `MONGODB_URI must explicitly specify the verification database name '${REQUIRED_VERIFY_DB_NAME}'.`,
     };
   }
@@ -151,14 +203,34 @@ export function validateAtlasVerifyUri(uri: string | undefined): UriValidationRe
   if (dbName !== REQUIRED_VERIFY_DB_NAME) {
     return {
       valid: false,
+      endpointClassification: 'INVALID',
+      validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+      warnings: [],
       reason: `MONGODB_URI targets database '${dbName}', which is rejected. Only '${REQUIRED_VERIFY_DB_NAME}' is permitted for this closeout.`,
     };
+  }
+
+  const allAtlasHosts = hosts.every(isAtlasHostDomain);
+  const warnings: string[] = [];
+  if (!allAtlasHosts) {
+    warnings.push(
+      'Remote MongoDB endpoint does not use a *.mongodb.net hostname; endpoint validation does NOT confirm MongoDB Atlas provider identity.',
+    );
+  } else if (protocol !== 'mongodb+srv:') {
+    warnings.push(
+      'Endpoint uses *.mongodb.net with mongodb:// instead of mongodb+srv://; confirm TLS and replica-set parameters.',
+    );
   }
 
   return {
     valid: true,
     dbName,
     protocol,
+    endpointClassification: allAtlasHosts
+      ? 'ATLAS_HOST_CANDIDATE'
+      : 'REMOTE_MONGODB_NON_ATLAS_HOST',
+    validationScope: 'REMOTE_ENDPOINT_SYNTAX_ONLY',
+    warnings,
   };
 }
 
@@ -168,6 +240,58 @@ export function assertConnectedVerifyDbName(dbName: string | undefined): void {
       `CONNECTED_DB_REJECTED: Connected database '${dbName || '(none)'}' does not match required verification database '${REQUIRED_VERIFY_DB_NAME}'.`,
     );
   }
+}
+
+export interface ReplicaConnectionDeps {
+  connect: (uri: string, opts: { serverSelectionTimeoutMS: number }) => Promise<unknown>;
+  getReadyState: () => number;
+  getDbName: () => string | undefined;
+  checkReplicaSet: () => Promise<boolean>;
+}
+
+/**
+ * Pure, dependency-injectable live replica-set connection gate.
+ * - If isLiveRequested is false: skips immediately with ZERO connection attempts.
+ * - If isLiveRequested is true: strictly validates URI, connects, verifies DB name,
+ *   and verifies replica-set topology before returning ready=true.
+ */
+export async function prepareReplicaTestConnection(
+  params: {
+    isLiveRequested: boolean;
+    uri: string | undefined;
+  },
+  deps: ReplicaConnectionDeps,
+): Promise<{
+  status: 'SKIPPED' | 'READY';
+  uriValidation?: UriValidationResult;
+}> {
+  if (!params.isLiveRequested) {
+    return { status: 'SKIPPED' };
+  }
+
+  const uriValidation = validateAtlasVerifyUri(params.uri);
+  if (!uriValidation.valid) {
+    throw new Error(`FAIL: Strict live replica URI validation failed: ${uriValidation.reason}`);
+  }
+
+  await deps.connect(params.uri!, { serverSelectionTimeoutMS: 5000 });
+
+  if (deps.getReadyState() !== 1) {
+    throw new Error(
+      `FAIL: MongoDB connection did not reach readyState 1 (got ${deps.getReadyState()}).`,
+    );
+  }
+
+  assertConnectedVerifyDbName(deps.getDbName());
+
+  const isReplicaSet = await deps.checkReplicaSet();
+  if (!isReplicaSet) {
+    throw new Error(
+      'FAIL: Connected MongoDB instance is not a replica set with transaction support.',
+    );
+  }
+
+  return { status: 'READY', uriValidation };
 }
 
 function stableStringify(obj: unknown): string {
@@ -191,10 +315,18 @@ function normalizeExpectedSchemaIndexes(
     });
   }
 
-  // Also include path-level unique indexes (e.g. schema path `{ unique: true }`)
-  for (const [pathName, schemaType] of Object.entries(model.schema.paths)) {
+  // Include path-level index declarations (unique, index, sparse, partialFilterExpression, expireAfterSeconds)
+  const paths = model.schema.paths || {};
+  for (const [pathName, schemaType] of Object.entries(paths)) {
     const opts = (schemaType as any).options || {};
-    if (opts.unique === true) {
+    const hasPathIndex =
+      opts.unique === true ||
+      opts.index === true ||
+      opts.sparse === true ||
+      opts.partialFilterExpression !== undefined ||
+      opts.expireAfterSeconds !== undefined;
+
+    if (hasPathIndex) {
       const alreadyPresent = results.some(
         (r) => Object.keys(r.key).length === 1 && r.key[pathName] === 1,
       );
@@ -202,10 +334,13 @@ function normalizeExpectedSchemaIndexes(
         results.push({
           key: { [pathName]: 1 },
           options: {
-            unique: true,
-            ...(opts.sparse ? { sparse: true } : {}),
-            ...(opts.partialFilterExpression
+            ...(opts.unique === true ? { unique: true } : {}),
+            ...(opts.sparse === true ? { sparse: true } : {}),
+            ...(opts.partialFilterExpression !== undefined
               ? { partialFilterExpression: opts.partialFilterExpression }
+              : {}),
+            ...(opts.expireAfterSeconds !== undefined
+              ? { expireAfterSeconds: opts.expireAfterSeconds }
               : {}),
           },
         });
@@ -218,6 +353,12 @@ function normalizeExpectedSchemaIndexes(
 
 /**
  * Strictly read-only index inspection against live MongoDB collection index metadata.
+ * Compares all options declared by project Mongoose schemas:
+ *   unique, sparse, partialFilterExpression, expireAfterSeconds
+ *
+ * Unexpected-index policy (FAIL): Any unexpected index marks status as 'FAIL' and causes
+ * assertIndexReportsValid() to throw.
+ *
  * NEVER calls syncIndexes(), createIndexes(), dropIndexes(), dropIndex(), or Model.init().
  */
 export async function inspectCollectionIndexesReadOnly(
@@ -264,25 +405,32 @@ export async function inspectCollectionIndexesReadOnly(
         `unique mismatch (expected=${Boolean(expected.options.unique)}, actual=${Boolean(matchingActual.unique)})`,
       );
     }
-    if (expected.options.sparse !== undefined && Boolean(expected.options.sparse) !== Boolean(matchingActual.sparse)) {
+    if (Boolean(expected.options.sparse) !== Boolean(matchingActual.sparse)) {
       mismatches.push(
         `sparse mismatch (expected=${Boolean(expected.options.sparse)}, actual=${Boolean(matchingActual.sparse)})`,
       );
     }
-    if (expected.options.partialFilterExpression !== undefined) {
+    if (
+      expected.options.partialFilterExpression !== undefined ||
+      matchingActual.partialFilterExpression !== undefined
+    ) {
       const expFilter = stableStringify(expected.options.partialFilterExpression);
       const actFilter = stableStringify(matchingActual.partialFilterExpression);
       if (expFilter !== actFilter) {
-        mismatches.push(`partialFilterExpression mismatch (expected=${expFilter}, actual=${actFilter})`);
+        mismatches.push(
+          `partialFilterExpression mismatch (expected=${expFilter}, actual=${actFilter})`,
+        );
       }
     }
     if (
-      expected.options.expireAfterSeconds !== undefined &&
-      expected.options.expireAfterSeconds !== matchingActual.expireAfterSeconds
+      expected.options.expireAfterSeconds !== undefined ||
+      matchingActual.expireAfterSeconds !== undefined
     ) {
-      mismatches.push(
-        `expireAfterSeconds mismatch (expected=${expected.options.expireAfterSeconds}, actual=${matchingActual.expireAfterSeconds})`,
-      );
+      if (expected.options.expireAfterSeconds !== matchingActual.expireAfterSeconds) {
+        mismatches.push(
+          `expireAfterSeconds mismatch (expected=${expected.options.expireAfterSeconds}, actual=${matchingActual.expireAfterSeconds})`,
+        );
+      }
     }
 
     if (mismatches.length > 0) {
@@ -305,14 +453,21 @@ export async function inspectCollectionIndexesReadOnly(
     })
     .map((idx) => ({ name: idx.name, key: idx.key }));
 
+  const hasFailure =
+    missingIndexes.length > 0 ||
+    mismatchedIndexes.length > 0 ||
+    (UNEXPECTED_INDEX_POLICY === 'FAIL' && unexpectedIndexes.length > 0);
+
   return {
     modelName,
     collectionName,
-    status: missingIndexes.length === 0 && mismatchedIndexes.length === 0 ? 'PASS' : 'FAIL',
+    status: hasFailure ? 'FAIL' : 'PASS',
+    unexpectedIndexPolicy: UNEXPECTED_INDEX_POLICY,
     existingCount: actualIndexes.length,
     missingIndexes,
     mismatchedIndexes,
     unexpectedIndexes,
+    comparedOptions: COMPARED_INDEX_OPTIONS,
   };
 }
 
@@ -322,16 +477,24 @@ export function assertIndexReportsValid(reports: CollectionIndexReport[]): void 
 
   const details = failing
     .map((r) => {
-      const missing = r.missingIndexes.map((m) => `MISSING ${JSON.stringify(m.expectedKey)}`).join(', ');
+      const missing = r.missingIndexes
+        .map((m) => `MISSING ${JSON.stringify(m.expectedKey)}`)
+        .join(', ');
       const mismatched = r.mismatchedIndexes
         .map((m) => `MISMATCH ${JSON.stringify(m.expectedKey)} (${m.reason})`)
         .join(', ');
-      return `${r.modelName}[${r.collectionName}]: ${[missing, mismatched].filter(Boolean).join(' | ')}`;
+      const unexpected =
+        UNEXPECTED_INDEX_POLICY === 'FAIL'
+          ? r.unexpectedIndexes
+              .map((u) => `UNEXPECTED ${u.name || '(unnamed)'} ${JSON.stringify(u.key)}`)
+              .join(', ')
+          : '';
+      return `${r.modelName}[${r.collectionName}]: ${[missing, mismatched, unexpected].filter(Boolean).join(' | ')}`;
     })
     .join('\n  ');
 
   throw new Error(
-    `INDEX_INSPECTION_FAILED: Read-only index inspection found missing or mismatched indexes (requires separate approval and remediation):\n  ${details}`,
+    `INDEX_INSPECTION_FAILED (policy: unexpected=${UNEXPECTED_INDEX_POLICY}): Read-only index inspection failed (requires separate approval and remediation):\n  ${details}`,
   );
 }
 
@@ -367,7 +530,6 @@ export async function runVerifiedSyntheticCleanup(
     }
   }
 
-  // Only delete the parent synthetic Hospital AFTER every dependent collection is verified clean
   if (parentTarget) {
     const dependentsClean = errors.length === 0;
     if (!dependentsClean) {

@@ -11,8 +11,7 @@ import { PatientProfile } from '../../src/server/models/PatientProfile.js';
 import { DoctorAvailability } from '../../src/server/models/DoctorAvailability.js';
 import { Appointment } from '../../src/server/models/Appointment.js';
 import {
-  validateAtlasVerifyUri,
-  assertConnectedVerifyDbName,
+  prepareReplicaTestConnection,
   inspectCollectionIndexesReadOnly,
   assertIndexReportsValid,
   runVerifiedSyntheticCleanup,
@@ -42,7 +41,8 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
   const testSuffix = Date.now().toString();
 
   async function cleanupTestTenant(): Promise<void> {
-    if (!testHospitalId || mongoose.connection.readyState !== 1) return;
+    if (!isLiveRequested || !isConnectedToReplicaSet || !testHospitalId) return;
+    if (mongoose.connection.readyState !== 1) return;
     const hId = testHospitalId;
     const dependentTargets: CleanupTarget[] = [
       {
@@ -92,62 +92,44 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
   }
 
   beforeAll(async () => {
-    const mongoUri = process.env.MONGODB_URI || process.env.MONGODB_TEST_URI;
-    if (!mongoUri) {
-      if (isLiveRequested) {
-        throw new Error(
-          'FAIL: Live replica-set testing was explicitly requested via REQUIRE_LIVE_REPLICA, but no MONGODB_URI is configured.',
-        );
-      }
+    // Explicit live opt-in required BEFORE inspecting URIs or attempting any connection
+    if (!isLiveRequested) {
       console.log(
         '[SKIPPED: Live Replica Set Not Connected - Set MONGODB_URI and REQUIRE_LIVE_REPLICA=true to execute live database tests]',
       );
       return;
     }
 
-    // Strict URI validation when live verification is requested
-    if (isLiveRequested) {
-      const uriCheck = validateAtlasVerifyUri(mongoUri);
-      if (!uriCheck.valid) {
-        throw new Error(`FAIL: Strict live replica URI validation failed: ${uriCheck.reason}`);
-      }
-    }
+    const mongoUri = process.env.MONGODB_URI || process.env.MONGODB_TEST_URI;
 
     try {
-      if (mongoose.connection.readyState === 0) {
-        await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
-      }
+      const gate = await prepareReplicaTestConnection(
+        { isLiveRequested, uri: mongoUri },
+        {
+          connect: (uri, opts) =>
+            mongoose.connection.readyState === 0
+              ? mongoose.connect(uri, opts)
+              : Promise.resolve(mongoose),
+          getReadyState: () => mongoose.connection.readyState,
+          getDbName: () => mongoose.connection.name,
+          checkReplicaSet: async () => {
+            const adminDb = mongoose.connection.db?.admin();
+            if (!adminDb) return false;
+            try {
+              const serverStatus: any = await adminDb.command({ hello: 1 });
+              return Boolean(serverStatus.setName || serverStatus.hosts);
+            } catch {
+              const isMasterStatus: any = await adminDb.command({ isMaster: 1 });
+              return Boolean(isMasterStatus.setName || isMasterStatus.hosts);
+            }
+          },
+        },
+      );
 
-      if (mongoose.connection.readyState !== 1) {
-        throw new Error('MongoDB connection did not reach readyState 1.');
-      }
-
-      if (isLiveRequested) {
-        assertConnectedVerifyDbName(mongoose.connection.name);
-      }
-
-      const adminDb = mongoose.connection.db?.admin();
-      if (adminDb) {
-        try {
-          const serverStatus: any = await adminDb.command({ hello: 1 });
-          isConnectedToReplicaSet = Boolean(serverStatus.setName || serverStatus.hosts);
-        } catch {
-          const isMasterStatus: any = await adminDb.command({ isMaster: 1 });
-          isConnectedToReplicaSet = Boolean(isMasterStatus.setName || isMasterStatus.hosts);
-        }
-      }
-
-      if (!isConnectedToReplicaSet) {
-        if (isLiveRequested) {
-          throw new Error(
-            'FAIL: Connected MongoDB instance is not a replica set with transaction support.',
-          );
-        }
-        console.log(
-          '[SKIPPED: Connected MongoDB instance is not an active replica set. Transactions required.]',
-        );
+      if (gate.status !== 'READY') {
         return;
       }
+      isConnectedToReplicaSet = true;
 
       // Strictly read-only index inspection — NEVER calls syncIndexes(), dropIndexes(), or init()
       const indexReports = await Promise.all([
