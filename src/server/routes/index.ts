@@ -15,6 +15,7 @@ import { labRouter } from './lab.routes.js';
 import pharmacyRouter from './pharmacy.routes.js';
 import billingRouter from './billing.routes.js';
 import { notificationRouter } from './notification.routes.js';
+import { patientPortalRouter } from './patientPortal.routes.js';
 
 export const apiRouter = Router();
 
@@ -80,6 +81,10 @@ apiRouter.use('/v1/billing', billingRouter);
 // Mount Notification routes under /api/notifications and /api/v1/notifications
 apiRouter.use('/notifications', notificationRouter);
 apiRouter.use('/v1/notifications', notificationRouter);
+
+// Mount Patient Portal routes under /api/patient-portal and /api/v1/patient-portal
+apiRouter.use('/patient-portal', patientPortalRouter);
+apiRouter.use('/v1/patient-portal', patientPortalRouter);
 
 // Base route for /api
 apiRouter.get('/', (_req, res) => {

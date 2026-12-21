@@ -810,3 +810,29 @@ export const paginationQuerySchema = z.object({
   sortBy: z.string().trim().max(50).optional(),
   sortOrder: z.enum(['asc', 'desc']).default('desc'),
 });
+
+// ==========================================
+// Day 20: Patient Portal Schemas
+// ==========================================
+export const patientPortalProfileUpdateSchema = z
+  .object({
+    phone: z.string().trim().min(7, 'Phone must be at least 7 characters').max(25).optional(),
+    email: z.string().trim().toLowerCase().email('Invalid email address').optional(),
+    bloodGroup: z.enum(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'UNKNOWN']).optional(),
+    emergencyContact: z
+      .object({
+        name: z.string().trim().min(1).max(100),
+        relationship: z.string().trim().min(1).max(50),
+        phone: z.string().trim().min(7).max(25),
+      })
+      .optional(),
+    address: addressSchema.optional(),
+  })
+  .strict();
+
+export const patientPaymentInitiateSchema = z.object({
+  paymentMethod: z.enum(['STRIPE', 'RAZORPAY']),
+  amount: z.number().min(0.01, 'Amount must be greater than 0'),
+  currency: z.string().trim().min(3).max(5).default('USD'),
+  idempotencyKey: z.string().trim().min(4).max(120).optional(),
+});

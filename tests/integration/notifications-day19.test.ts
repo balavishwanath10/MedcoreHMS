@@ -60,7 +60,7 @@ describe('Day 19: Notification System (In-App, Socket.IO, Resend/SMTP, Twilio, B
         },
       ];
 
-      vi.spyOn(Notification, 'find').mockImplementation((filter: any) => {
+      vi.spyOn(Notification, 'find').mockImplementation(((filter: any) => {
         expect(filter.recipientUserId).toBe(userAId);
         expect(filter.hospitalId).toBe(hospitalAId);
         expect(filter.isDeleted).toBe(false);
@@ -70,8 +70,8 @@ describe('Day 19: Notification System (In-App, Socket.IO, Resend/SMTP, Twilio, B
               limit: () => Promise.resolve(mockItems),
             }),
           }),
-        } as any;
-      });
+        };
+      }) as any);
       vi.spyOn(Notification, 'countDocuments')
         .mockResolvedValueOnce(1)
         .mockResolvedValueOnce(1);
