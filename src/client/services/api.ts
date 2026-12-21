@@ -951,3 +951,39 @@ export async function downloadPrescriptionPdfBlob(prescriptionId: string): Promi
   }
   return response.blob();
 }
+
+// ==========================================
+// Day 22: Role-Specific Dashboards & Analytics
+// ==========================================
+export async function fetchAnalyticsDashboard(): Promise<any> {
+  const response = await fetch('/api/analytics/dashboard', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load dashboard analytics');
+  }
+  return result.data;
+}
+
+export async function fetchAppointmentAnalytics(): Promise<any> {
+  const response = await fetch('/api/analytics/appointments', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load appointment analytics');
+  }
+  return result.data;
+}
+
+export async function fetchRevenueAnalytics(): Promise<any> {
+  const response = await fetch('/api/analytics/revenue', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load revenue analytics');
+  }
+  return result.data;
+}

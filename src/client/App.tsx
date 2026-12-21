@@ -10,12 +10,14 @@ import { LabPage } from './pages/LabPage';
 import { PharmacyPage } from './pages/PharmacyPage';
 import { BillingPage } from './pages/BillingPage';
 import { PatientPortalPage } from './pages/PatientPortalPage';
+import { AnalyticsDashboardPage } from './pages/AnalyticsDashboardPage';
 
 export const App: React.FC = () => {
   return (
     <Layout>
       <Routes>
         <Route path="/" element={<HomePage />} />
+        <Route path="/dashboard" element={<AnalyticsDashboardPage />} />
         <Route path="/admin/hospitals" element={<HospitalAdminPage />} />
         <Route path="/appointments" element={<AppointmentsPage />} />
         <Route path="/emr" element={<EncounterPage />} />
