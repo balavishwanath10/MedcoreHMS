@@ -14,6 +14,7 @@ import {
   CreditCard,
   UserCheck,
   BarChart3,
+  Search,
 } from 'lucide-react';
 
 interface LayoutProps {
@@ -26,6 +27,7 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
   const navLinks = [
     { to: '/', label: 'System Overview', icon: Home },
     { to: '/dashboard', label: 'Analytics', icon: BarChart3 },
+    { to: '/search', label: 'Search', icon: Search },
     { to: '/admin/hospitals', label: 'Hospital Governance', icon: Building2 },
     { to: '/appointments', label: 'Appointments & Schedules', icon: Calendar },
     { to: '/emr', label: 'EMR & Clinical Records', icon: FileText },

@@ -987,3 +987,30 @@ export async function fetchRevenueAnalytics(): Promise<any> {
   }
   return result.data;
 }
+
+// ==========================================
+// Day 23: Global Search API
+// ==========================================
+export async function fetchGlobalSearch(params: {
+  q?: string;
+  domain?: string;
+  sortOrder?: 'asc' | 'desc';
+  page?: number;
+  limit?: number;
+}): Promise<any> {
+  const sp = new URLSearchParams();
+  if (params.q) sp.set('q', params.q);
+  if (params.domain) sp.set('domain', params.domain);
+  if (params.sortOrder) sp.set('sortOrder', params.sortOrder);
+  if (params.page) sp.set('page', String(params.page));
+  if (params.limit) sp.set('limit', String(params.limit));
+
+  const response = await fetch(`/api/search?${sp.toString()}`, {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Search request failed');
+  }
+  return result.data;
+}

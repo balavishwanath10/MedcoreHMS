@@ -11,6 +11,7 @@ import { PharmacyPage } from './pages/PharmacyPage';
 import { BillingPage } from './pages/BillingPage';
 import { PatientPortalPage } from './pages/PatientPortalPage';
 import { AnalyticsDashboardPage } from './pages/AnalyticsDashboardPage';
+import { SearchPage } from './pages/SearchPage';
 
 export const App: React.FC = () => {
   return (
@@ -18,6 +19,7 @@ export const App: React.FC = () => {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/dashboard" element={<AnalyticsDashboardPage />} />
+        <Route path="/search" element={<SearchPage />} />
         <Route path="/admin/hospitals" element={<HospitalAdminPage />} />
         <Route path="/appointments" element={<AppointmentsPage />} />
         <Route path="/emr" element={<EncounterPage />} />
