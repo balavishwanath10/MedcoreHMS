@@ -17,6 +17,11 @@ const __dirname = path.dirname(__filename);
 
 export const app = express();
 
+// Trust single reverse proxy hop in production (Render) for accurate client IP & secure cookies
+if (env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
 // Security middleware
 app.use(
   helmet({
@@ -24,13 +29,11 @@ app.use(
   }),
 );
 
-// CORS configuration - strict allow-list
-const allowedOrigins = [
-  env.CLIENT_URL,
-  'http://localhost:5173',
-  'http://localhost:3000',
-  'http://127.0.0.1:5173',
-];
+// CORS configuration - strict allow-list (production restricts to configured CLIENT_URL only)
+const allowedOrigins =
+  env.NODE_ENV === 'production'
+    ? [env.CLIENT_URL]
+    : [env.CLIENT_URL, 'http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173'];
 
 app.use(
   cors({

@@ -41,7 +41,7 @@ export async function runSeed(): Promise<{ success: boolean; counts: Record<stri
 
   // Demo password loaded from env or default demo-only passphrase (never logged!)
   const demoPassword = process.env.DEMO_SEED_PASSWORD || 'MedCoreDemo!2026';
-  const passwordHash = await bcrypt.hash(demoPassword, 10);
+  const passwordHash = await bcrypt.hash(demoPassword, 12);
 
   try {
     // 1. Seed 2 Hospitals

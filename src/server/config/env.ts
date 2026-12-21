@@ -3,15 +3,66 @@ import { z } from 'zod';
 
 dotenv.config();
 
-const envSchema = z.object({
-  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
-  PORT: z.coerce.number().default(5000),
-  CLIENT_URL: z.string().default('http://localhost:5173'),
-  MONGODB_URI: z.string().default('mongodb://localhost:27017/medcorehms'),
-  JWT_ACCESS_SECRET: z.string().default('development-jwt-access-secret-min-32-chars-long'),
-  JWT_REFRESH_SECRET: z.string().default('development-jwt-refresh-secret-min-32-chars-long'),
-  REDIS_URL: z.string().optional(),
-});
+const DEV_JWT_ACCESS_DEFAULT = 'development-jwt-access-secret-min-32-chars-long';
+const DEV_JWT_REFRESH_DEFAULT = 'development-jwt-refresh-secret-min-32-chars-long';
+const DEV_MONGODB_URI_DEFAULT = 'mongodb://localhost:27017/medcorehms';
+
+export const envSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+    PORT: z.coerce.number().default(5000),
+    CLIENT_URL: z.string().default('http://localhost:5173'),
+    MONGODB_URI: z.string().default(DEV_MONGODB_URI_DEFAULT),
+    JWT_ACCESS_SECRET: z.string().default(DEV_JWT_ACCESS_DEFAULT),
+    JWT_REFRESH_SECRET: z.string().default(DEV_JWT_REFRESH_DEFAULT),
+    REDIS_URL: z.string().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.NODE_ENV !== 'production') {
+      return;
+    }
+
+    if (
+      !data.JWT_ACCESS_SECRET ||
+      data.JWT_ACCESS_SECRET === DEV_JWT_ACCESS_DEFAULT ||
+      data.JWT_ACCESS_SECRET.toLowerCase().includes('placeholder') ||
+      data.JWT_ACCESS_SECRET.length < 32
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_ACCESS_SECRET'],
+        message: 'Production JWT_ACCESS_SECRET must be explicitly set (>= 32 chars, non-default).',
+      });
+    }
+
+    if (
+      !data.JWT_REFRESH_SECRET ||
+      data.JWT_REFRESH_SECRET === DEV_JWT_REFRESH_DEFAULT ||
+      data.JWT_REFRESH_SECRET.toLowerCase().includes('placeholder') ||
+      data.JWT_REFRESH_SECRET.length < 32
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_REFRESH_SECRET'],
+        message: 'Production JWT_REFRESH_SECRET must be explicitly set (>= 32 chars, non-default).',
+      });
+    }
+
+    const lowerUri = (data.MONGODB_URI || '').toLowerCase();
+    if (
+      !data.MONGODB_URI ||
+      data.MONGODB_URI === DEV_MONGODB_URI_DEFAULT ||
+      lowerUri.includes('placeholder') ||
+      lowerUri.includes('localhost') ||
+      lowerUri.includes('127.0.0.1')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['MONGODB_URI'],
+        message: 'Production MONGODB_URI must be explicitly configured to a remote database.',
+      });
+    }
+  });
 
 const parsedEnv = envSchema.safeParse(process.env);
 

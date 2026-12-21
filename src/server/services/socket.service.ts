@@ -25,12 +25,15 @@ class SocketService {
       return this.io;
     }
 
-    const allowedOrigins = [
-      env.CLIENT_URL,
-      'http://localhost:5173',
-      'http://localhost:3000',
-      'http://127.0.0.1:5173',
-    ];
+    const allowedOrigins =
+      env.NODE_ENV === 'production'
+        ? [env.CLIENT_URL]
+        : [
+            env.CLIENT_URL,
+            'http://localhost:5173',
+            'http://localhost:3000',
+            'http://127.0.0.1:5173',
+          ];
 
     this.io = new SocketIOServer(httpServer, {
       cors: {

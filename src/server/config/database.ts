@@ -67,10 +67,11 @@ export async function connectDatabase(): Promise<typeof mongoose | null> {
     return conn;
   } catch (error) {
     const err = error as Error;
-    // Log error name and code, never credentials
+    // Log error name and redacted message, never credentials or raw URIs
+    const redactedMessage = err.message.replace(/mongodb(\+srv)?:\/\/[^\s'"]+/gi, '[URI_REDACTED]');
     logger.error('Failed to connect to MongoDB', {
       errorName: err.name,
-      message: err.message,
+      message: redactedMessage,
     });
     // Return null rather than crashing on startup when DB is initially offline,
     // allowing health check to report status truthfully.

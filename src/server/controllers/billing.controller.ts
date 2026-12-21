@@ -722,10 +722,26 @@ export class BillingController {
         return;
       }
 
-      const secret =
+      const configuredSecret =
         process.env.PAYMENT_WEBHOOK_SECRET ||
-        process.env.STRIPE_WEBHOOK_SECRET ||
-        'whsec_medcore_payment_webhook_secret';
+        (stripeHeader ? process.env.STRIPE_WEBHOOK_SECRET : undefined) ||
+        (razorpayHeader ? process.env.RAZORPAY_WEBHOOK_SECRET : undefined) ||
+        process.env.STRIPE_WEBHOOK_SECRET;
+
+      if (!configuredSecret && process.env.NODE_ENV === 'production') {
+        logger.error('Payment webhook rejected: no webhook secret configured in production');
+        res.status(503).json({
+          success: false,
+          error: {
+            code: 'WEBHOOK_NOT_CONFIGURED',
+            message: 'Payment webhook verification secret is not configured',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const secret = configuredSecret || 'whsec_medcore_payment_webhook_secret';
 
       const rawPayload = req.rawBody
         ? req.rawBody.toString('utf8')
