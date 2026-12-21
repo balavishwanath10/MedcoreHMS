@@ -828,3 +828,126 @@ export async function fetchInvoicePayments(invoiceId: string): Promise<any[]> {
   }
   return result.data;
 }
+
+// ==========================================
+// Day 21: Patient Portal & Notifications API
+// ==========================================
+export async function fetchPatientPortalDashboard(): Promise<any> {
+  const response = await fetch('/api/patient-portal/dashboard', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load patient dashboard');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalProfile(): Promise<any> {
+  const response = await fetch('/api/patient-portal/profile', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load patient profile');
+  }
+  return result.data;
+}
+
+export async function updatePatientPortalProfile(data: {
+  phone?: string;
+  email?: string;
+  bloodGroup?: string;
+}): Promise<any> {
+  const response = await fetch('/api/patient-portal/profile', {
+    method: 'PATCH',
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to update patient profile');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalAppointments(): Promise<any> {
+  const response = await fetch('/api/patient-portal/appointments', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load appointments');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalMedicalRecords(): Promise<any> {
+  const response = await fetch('/api/patient-portal/medical-records', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load medical records');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalPrescriptions(): Promise<any> {
+  const response = await fetch('/api/patient-portal/prescriptions', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load prescriptions');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalLabReports(): Promise<any> {
+  const response = await fetch('/api/patient-portal/lab-reports', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load lab reports');
+  }
+  return result.data;
+}
+
+export async function fetchPatientPortalInvoices(): Promise<any> {
+  const response = await fetch('/api/patient-portal/invoices', {
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to load invoices');
+  }
+  return result.data;
+}
+
+export async function initiatePatientPortalPayment(
+  invoiceId: string,
+  data: { paymentMethod: 'STRIPE' | 'RAZORPAY'; amount: number; currency: string },
+): Promise<any> {
+  const response = await fetch(`/api/patient-portal/invoices/${invoiceId}/initiate-payment`, {
+    method: 'POST',
+    headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const result: ApiResponse<any> = await response.json();
+  if (!result.success || !result.data) {
+    throw new Error(result.error?.message || 'Failed to initiate payment');
+  }
+  return result.data;
+}
+
+export async function downloadPrescriptionPdfBlob(prescriptionId: string): Promise<Blob> {
+  const response = await fetch(`/api/prescriptions/${prescriptionId}/pdf`, {
+    headers: { ...getAuthHeader() },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to download prescription PDF (HTTP ${response.status})`);
+  }
+  return response.blob();
+}

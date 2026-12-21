@@ -12,6 +12,7 @@ import {
   FlaskConical,
   Package,
   CreditCard,
+  UserCheck,
 } from 'lucide-react';
 
 interface LayoutProps {
@@ -30,6 +31,7 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
     { to: '/lab', label: 'Laboratory & Diagnostics', icon: FlaskConical },
     { to: '/pharmacy', label: 'Pharmacy & Inventory', icon: Package },
     { to: '/billing', label: 'Billing & Invoices', icon: CreditCard },
+    { to: '/patient-portal', label: 'Patient Portal', icon: UserCheck },
   ];
 
   return (
