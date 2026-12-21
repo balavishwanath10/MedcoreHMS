@@ -1,145 +1,105 @@
 # MedCoreHMS — Multi-Tenant Hospital Management System
 
-MedCoreHMS is an enterprise-grade, multi-tenant Hospital Management System built from scratch as a unified full-stack application. It features strict data isolation between hospital tenants, role-based access control across nine specialized clinical and administrative roles, comprehensive Electronic Medical Records (EMR), appointment scheduling, pharmacy inventory with FIFO batch management, laboratory processing, and financial invoicing.
+MedCoreHMS is a unified, production-oriented multi-tenant Hospital Management System built on React 19, Vite, Express, TypeScript, and MongoDB/Mongoose.
+
+> **Architecture Deviation Note:** The original PRD proposed Next.js/NestJS/Prisma/PostgreSQL. Per [docs/TECHNOLOGY_DECISIONS.md](docs/TECHNOLOGY_DECISIONS.md), the approved architecture uses a unified single-root MERN/Mongoose stack suitable for deployment as a single Render Web Service.
 
 ---
 
-## 1. Unified Application Architecture
+## Key Capabilities (Days 1–26)
 
-Unlike traditional multi-project repositories with separate `client/` and `server/` packages, MedCoreHMS is engineered as **ONE unified application** within a single root folder:
-
-- **Single Root Structure:** One `package.json`, one `package-lock.json`, and one dependency tree.
-- **Unified Build:** `npm run build` bundles the React 19 frontend into `dist/client` and compiles the Express TypeScript backend into `dist/server`.
-- **Single Runtime Service:** Express hosts the REST API at `/api/*` and serves the production SPA static bundle on a single application port (`process.env.PORT`).
-- **Target Platform:** Designed for seamless deployment as a single **Render Web Service** with external managed MongoDB Atlas.
-
----
-
-## 2. Approved Technology Stack (Option A)
-
-| Layer             | Technology               | Version        | Purpose                                          |
-| :---------------- | :----------------------- | :------------- | :----------------------------------------------- |
-| **Frontend**      | React                    | 19.0.0         | Component architecture & client view             |
-| **Build Tool**    | Vite                     | 6.1.0          | Fast HMR and optimized production bundling       |
-| **Language**      | TypeScript               | 5.7.3          | Strict end-to-end type safety                    |
-| **Styling**       | Tailwind CSS             | 3.4.17         | Utility-first responsive design system           |
-| **State & Cache** | TanStack Query & Zustand | 5.66.0 / 5.0.3 | Server-state caching and lightweight UI store    |
-| **Routing**       | React Router             | 7.1.5          | Client-side SPA navigation                       |
-| **Backend**       | Express.js               | 4.21.2         | Modular REST API service & static asset host     |
-| **Database**      | MongoDB / Mongoose       | 8.10.1         | Document persistence & schema validation         |
-| **Validation**    | Zod                      | 3.24.2         | Request payload validation & runtime parsing     |
-| **Security**      | Helmet & CORS            | 8.0.0 / 2.8.5  | HTTP header hardening & strict origin allow-list |
-| **Testing**       | Vitest                   | 3.0.5          | Blazing-fast unit and integration test runner    |
+- **Multi-Tenant Governance (Days 6–7):** Hospital onboarding, verification, departments, doctor profiles, and strict `hospitalId` isolation.
+- **Appointments & Scheduling (Days 8–10):** Weekly schedules, slot generation, transactional overlap prevention, lifecycle state machine (`PENDING → CONFIRMED → IN_PROGRESS → COMPLETED`, `CANCELLED`, `NO_SHOW`), emergency flag, and persistent appointment reminders.
+- **EMR & Clinical History (Days 11–12):** Append-only encounters, vitals & BMI calculation, diagnoses, treatments, allergies, vaccinations, family history, and signed addenda.
+- **Prescriptions & PDFs (Days 13–14):** Formulary search, append-only prescription amendments, PNG magic-byte & SVG sanitized doctor signatures, and ISO 32000-1 pure Node.js PDF 1.4 generation.
+- **Laboratory (Days 15–16):** Test catalogue, multi-test orders, authoritative reference ranges, abnormal/critical auto-evaluation, senior approval, and strict patient privacy on unapproved results.
+- **Pharmacy (Day 17):** Batch inventory, FEFO (default) & FIFO dispensing, atomic conditional decrements (`$gte` / `$inc`), multi-item rollback compensation, and 30-day expiry alerts.
+- **Billing & Payments (Day 18):** Itemized invoices, 0% default tax, collision retry loop, role-restricted manual payments (`PATIENT` denied), Stripe/Razorpay webhook HMAC verification with 300s replay tolerance, and idempotency keys.
+- **Notifications (Day 19):** Socket.IO authenticated user/hospital rooms, Resend + Nodemailer SMTP email abstraction, Twilio SMS, lazy BullMQ/Redis queues with retries & dead-letter tracking.
+- **Patient Portal (Days 20–21):** Self-service APIs and React UI for dashboard, appointments, medical records, prescriptions + PDF download, **approved-only** lab reports, invoices + pending payment intents, and profile updates.
+- **Role-Specific Dashboards & Analytics (Day 22):** Live Recharts visualizations and role-scoped KPIs across all staff roles derived strictly from persisted records.
+- **Global Search (Day 23):** Permission-aware, regex-escaped, paginated search across patients, doctors, and medicines.
 
 ---
 
-## 3. Project Directory Structure
+## Project Structure
 
-```
-MedCoreHMS/
-|-- src/
-|   |-- client/               # React 19 SPA frontend
-|   |   |-- components/       # Reusable UI components & Layout
-|   |   |-- pages/            # Page-level components (HomePage shell)
-|   |   |-- hooks/            # Custom React hooks
-|   |   |-- services/         # API clients (fetchHealth)
-|   |   |-- store/            # Zustand state stores
-|   |   |-- types/            # Client-specific types
-|   |   |-- App.tsx           # Router & layout container
-|   |   |-- main.tsx          # Application entry & QueryClientProvider
-|   |   |-- index.css         # Tailwind base styles
-|   |
-|   |-- server/               # Express.js TypeScript backend
-|   |   |-- config/           # Environment validation & DB connection
-|   |   |-- middleware/       # Error handling, logging, notFound
-|   |   |-- routes/           # REST endpoints (/api/health, /api)
-|   |   |-- models/           # Mongoose schemas & indexes (Day 3)
-|   |   |-- utils/            # Structured logger with redaction
-|   |   |-- app.ts            # Express app configuration & middleware
-|   |   |-- server.ts         # Server entry, DB init & graceful shutdown
-|   |
-|   |-- shared/               # Shared across client & server
-|       |-- types/            # Domain interfaces (Hospital, User, Patient)
-|       |-- schemas/          # Zod validation schemas
-|       |-- constants/        # Nine PRD roles & enums
-|
-|-- dist/                     # Production build artifacts
-|   |-- client/               # Compiled Vite frontend assets
-|   |-- server/               # Compiled Express backend runtime
-|
-|-- tests/                    # Automated test suites
-|   |-- unit/                 # Unit tests (health, schemas, models)
-|   |-- integration/          # In-memory Express integration tests
-|   |-- utils/                # In-memory test dispatcher
-|
-|-- docs/                     # Architectural documentation
-|   |-- diagrams/             # Mermaid architectural diagrams
-|   |-- reports/              # Daily verification completion reports
-|
-|-- index.html                # HTML5 entry template
-|-- vite.config.ts            # Vite bundler & dev proxy config
-|-- tsconfig.json             # Root & client TypeScript configuration
-|-- tsconfig.server.json      # Server compilation configuration
-|-- package.json              # Unified project dependencies & scripts
-|-- .env.example              # Sample environment template
-|-- .gitignore                # Git exclusions (secrets, builds, node_modules)
+```text
+src/
+  client/   # React 19 + Vite + Tailwind CSS + Recharts + TanStack Query
+  server/   # Express + TypeScript + Mongoose + Socket.IO + BullMQ
+  shared/   # Shared Zod schemas, TypeScript types, and 9-role constants
+tests/      # Vitest unit, integration, and cross-module E2E API journeys
+scripts/    # Idempotent demo seed (seed.ts) & Atlas verification harness (verify-db.ts)
+docs/       # Architecture decisions, OpenAPI notes, reports, and Atlas checklist
 ```
 
 ---
 
-## 4. Prerequisites
+## Quick Start
 
-- **Node.js:** v20.x or v22.x LTS (compatible with v26.3.x active)
-- **npm:** v9.x or later
-- **MongoDB:** MongoDB Atlas or local MongoDB replica set (for transaction support)
+```powershell
+# 1. Install dependencies
+npm install
 
----
+# 2. Configure environment variables (never commit .env!)
+Copy-Item .env.example .env
 
-## 5. Installation and Setup
+# 3. Development (server + Vite client concurrently)
+npm run dev
 
-1. **Clone the repository:**
-
-   ```bash
-   git clone https://github.com/balavishwanath10/MedCoreHMS.git
-   cd MedCoreHMS
-   ```
-
-2. **Install dependencies:**
-
-   ```bash
-   npm install
-   ```
-
-3. **Configure environment variables:**
-   ```bash
-   cp .env.example .env
-   ```
-   _Edit `.env` to configure your MongoDB connection string and runtime settings._
+# 4. Run full checks
+npm run typecheck
+npm run format:check
+npm test
+npm run test:coverage
+npm run build
+```
 
 ---
 
-## 6. Available Scripts
+## API Documentation (Swagger UI)
 
-| Command                    | Description                                                      |
-| :------------------------- | :--------------------------------------------------------------- |
-| `npm run dev`              | Runs both Express backend and Vite frontend concurrently         |
-| `npm run dev:client`       | Starts Vite development server at `http://localhost:5173`        |
-| `npm run dev:server`       | Starts Express backend in watch mode via `tsx` on `PORT`         |
-| `npm run build`            | Builds both frontend (`dist/client`) and backend (`dist/server`) |
-| `npm start`                | Launches production Express server hosting API & static frontend |
-| `npm run typecheck`        | Validates strict TypeScript types for client and server          |
-| `npm run lint`             | Runs TypeScript type checking and Prettier format verification   |
-| `npm run format`           | Auto-formats codebase with Prettier                              |
-| `npm test`                 | Executes all Vitest unit and integration test suites             |
-| `npm run test:unit`        | Executes unit test suites                                        |
-| `npm run test:integration` | Executes in-memory integration test suites                       |
+When the server is running:
+- **Interactive Swagger UI:** `http://localhost:5000/api/docs`
+- **Raw OpenAPI 3.0.3 JSON:** `http://localhost:5000/api/docs.json`
 
 ---
 
-## 7. Current Implementation Status
+## Demo Seed Data (Non-Production Only)
 
-- [x] **Phase 0:** Environment & repository audit complete (`docs/INITIAL_ENVIRONMENT_AUDIT.md`).
-- [x] **Day 1:** Unified React 19 + Express foundation operational; health endpoint verified; production build verified (`docs/reports/DAY_1_COMPLETION_REPORT.md`).
-- [x] **Day 2:** Architecture & MongoDB schema design documented (`docs/reports/DAY_2_COMPLETION_REPORT.md`).
-- [x] **Day 3:** Core Mongoose models implemented and verified (`docs/reports/DAY_3_COMPLETION_REPORT.md`).
-- [ ] **Day 4+:** Authentication, RBAC, and business modules (Strictly out of scope until approved).
+```powershell
+npx tsx scripts/seed.ts
+```
+
+Seeds **2 hospitals**, **8 doctors across specialisations**, **30 synthetic patients**, **2 weeks of appointment history**, and accounts for **all 9 PRD roles**:
+- `superadmin@medcorehms.local` (`SUPER_ADMIN`)
+- `admin@metrohealth.local` (`HOSPITAL_ADMIN`)
+- `dr.chen@metrohealth.local` (`DOCTOR`)
+- `nurse@metrohealth.local` (`NURSE`)
+- `reception@metrohealth.local` (`RECEPTIONIST`)
+- `lab@metrohealth.local` (`LAB_TECHNICIAN`)
+- `pharmacy@metrohealth.local` (`PHARMACIST`)
+- `accounts@metrohealth.local` (`ACCOUNTANT`)
+- `patient.demo@metrohealth.local` (`PATIENT`)
+
+Set `DEMO_SEED_PASSWORD` in `.env` before seeding (default dev-only passphrase is defined in `scripts/seed.ts` and never logged).
+
+---
+
+## Security & External Service Status
+
+- **JWT & Refresh Token Security:** Short-lived access tokens + rotated refresh tokens with family revocation on reuse detection.
+- **Tenant Isolation:** Every hospital-scoped record enforces `hospitalId` from verified JWT claims.
+- **External Providers (Resend, SMTP, Twilio, Stripe, Razorpay, Redis):** All remain **NOT VERIFIED** in automated tests until live credentials are provisioned. Unconfigured providers honestly report `UNAVAILABLE` without claiming success.
+- **MongoDB Atlas Live Verification:** **NOT VERIFIED** — scheduled after Day 26 via [docs/reports/MONGODB_ATLAS_CLOSEOUT_CHECKLIST.md](docs/reports/MONGODB_ATLAS_CLOSEOUT_CHECKLIST.md).
+- **Production Deployment:** **NOT STARTED** (Days 27–28 only).
+
+---
+
+## Additional Deliverables
+
+- [Technical Report](docs/TECHNICAL_REPORT.md)
+- [Video Walkthrough Outline](docs/VIDEO_WALKTHROUGH_OUTLINE.md)
+- [Technology Decisions](docs/TECHNOLOGY_DECISIONS.md)
+- [Appointment Concurrency Design](docs/architecture/APPOINTMENT_CONCURRENCY.md)

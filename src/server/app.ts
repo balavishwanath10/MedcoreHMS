@@ -5,7 +5,9 @@ import cookieParser from 'cookie-parser';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import swaggerUi from 'swagger-ui-express';
 import { env } from './config/env.js';
+import { openApiSpec } from './config/openapi.js';
 import { logger } from './utils/logger.js';
 import { apiRouter } from './routes/index.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
@@ -65,6 +67,12 @@ app.use((req, _res, next) => {
   }
   next();
 });
+
+// OpenAPI / Swagger UI documentation at /api/docs
+app.get('/api/docs.json', (_req, res) => {
+  res.json(openApiSpec);
+});
+app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
 // Mount API routes under /api
 app.use('/api', apiRouter);
