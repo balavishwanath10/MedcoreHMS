@@ -124,6 +124,12 @@ const InvoiceSchema = new Schema<InvoiceDocument>(
       required: true,
       min: 0,
     },
+    currency: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: 'USD',
+    },
     status: {
       type: String,
       enum: ['DRAFT', 'ISSUED', 'PAID', 'PARTIALLY_PAID', 'CANCELLED', 'VOID'],

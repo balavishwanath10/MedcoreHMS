@@ -633,6 +633,7 @@ export interface IInvoice {
   _id?: string;
   hospitalId: string;
   patientId: string;
+  currency?: string;
   encounterId?: string;
   invoiceNumber: string;
   lineItems: IInvoiceLineItem[];

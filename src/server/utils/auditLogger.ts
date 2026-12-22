@@ -1,3 +1,4 @@
+import type mongoose from 'mongoose';
 import { AuditLog } from '../models/AuditLog.js';
 import { logger } from './logger.js';
 
@@ -12,21 +13,42 @@ export async function recordAuditEvent(params: {
   userAgent?: string;
   details?: Record<string, any>;
   diff?: { before?: any; after?: any };
+  session?: mongoose.ClientSession;
+  throwOnError?: boolean;
 }): Promise<void> {
+  const { session, throwOnError, ...auditFields } = params;
   try {
-    await AuditLog.create({
-      ...params,
-      timestamp: new Date(),
-    });
-    logger.info(`[AUDIT] ${params.action} on ${params.entityType}:${params.entityId}`, {
-      userId: params.userId,
-      userRole: params.userRole,
-      hospitalId: params.hospitalId,
-    });
+    if (session) {
+      await AuditLog.create(
+        [
+          {
+            ...auditFields,
+            timestamp: new Date(),
+          },
+        ],
+        { session },
+      );
+    } else {
+      await AuditLog.create({
+        ...auditFields,
+        timestamp: new Date(),
+      });
+    }
+    logger.info(
+      `[AUDIT] ${auditFields.action} on ${auditFields.entityType}:${auditFields.entityId}`,
+      {
+        userId: auditFields.userId,
+        userRole: auditFields.userRole,
+        hospitalId: auditFields.hospitalId,
+      },
+    );
   } catch (err: any) {
     logger.error('Failed to persist audit log record', {
       error: err.message,
-      action: params.action,
+      action: auditFields.action,
     });
+    if (throwOnError) {
+      throw err;
+    }
   }
 }

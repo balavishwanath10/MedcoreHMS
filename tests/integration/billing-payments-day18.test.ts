@@ -452,9 +452,11 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
         data: {
           invoiceId,
           amount: 150.0,
+          currency: 'USD',
           gatewayTransactionId: 'pi_test_3N2j8492hf',
           idempotencyKey: 'wh_idemp_9999',
           hospitalId: hospitalAId,
+          patientId: patientProfileId,
         },
       };
 
@@ -470,6 +472,7 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
         _id: invoiceId,
         hospitalId: hospitalAId,
         patientId: patientProfileId,
+        currency: 'USD',
         totalAmount: 150.0,
         paidAmount: 0,
         balanceDue: 150.0,
@@ -480,10 +483,22 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
         }),
       };
 
-      vi.spyOn(PaymentTransaction, 'findOne').mockResolvedValue(null);
-      vi.spyOn(PaymentTransaction, 'create').mockResolvedValue({} as any);
-      vi.spyOn(Invoice, 'findOne').mockResolvedValue(mockInvoice);
-      vi.spyOn(AuditLog, 'create').mockResolvedValue({} as any);
+      const fakeSession: any = {
+        startTransaction: vi.fn(),
+        commitTransaction: vi.fn().mockResolvedValue(undefined),
+        abortTransaction: vi.fn().mockResolvedValue(undefined),
+        endSession: vi.fn().mockResolvedValue(undefined),
+        inTransaction: vi.fn(() => false),
+      };
+      vi.spyOn(mongoose, 'startSession').mockResolvedValue(fakeSession);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue({
+        session: vi.fn().mockResolvedValue(null),
+      } as any);
+      vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{}] as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValue({
+        session: vi.fn().mockResolvedValue(mockInvoice),
+      } as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
 
       const res = await makeRequest(app, {
         method: 'POST',
@@ -499,7 +514,9 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
       expect(mockInvoice.status).toBe('PAID');
       expect(mockInvoice.paidAmount).toBe(150.0);
       expect(mockInvoice.balanceDue).toBe(0);
-      expect(mockInvoice.save).toHaveBeenCalled();
+      expect(mockInvoice.save).toHaveBeenCalledWith({ session: fakeSession });
+      expect(fakeSession.commitTransaction).toHaveBeenCalledTimes(1);
+      expect(fakeSession.endSession).toHaveBeenCalledTimes(1);
     });
   });
 

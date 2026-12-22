@@ -925,168 +925,467 @@ export class BillingController {
         const {
           invoiceId,
           amount,
-          idempotencyKey,
           gatewayTransactionId,
+          gatewayEventId,
           hospitalId,
           patientId,
           currency,
         } = data || {};
 
-        if (!invoiceId) {
+        // 1. Validate minimum required trusted identifiers (no optional bypasses)
+        const normalizedInvoiceId = typeof invoiceId === 'string' ? invoiceId.trim() : '';
+        const normalizedHospitalId = typeof hospitalId === 'string' ? hospitalId.trim() : '';
+        const normalizedPatientId = typeof patientId === 'string' ? patientId.trim() : '';
+        const rawGatewayId =
+          typeof gatewayTransactionId === 'string' && gatewayTransactionId.trim()
+            ? gatewayTransactionId.trim()
+            : typeof gatewayEventId === 'string' && gatewayEventId.trim()
+              ? gatewayEventId.trim()
+              : '';
+
+        if (!normalizedInvoiceId) {
           res.status(400).json({
             success: false,
-            error: { code: 'INVALID_PAYLOAD', message: 'Webhook missing invoiceId' },
+            error: { code: 'INVALID_PAYLOAD', message: 'Webhook missing required invoiceId' },
             timestamp: new Date().toISOString(),
           });
           return;
         }
 
-        const invoice = await Invoice.findOne({ _id: invoiceId, isDeleted: false });
-        if (!invoice) {
-          res.status(404).json({
-            success: false,
-            error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found' },
-            timestamp: new Date().toISOString(),
-          });
-          return;
-        }
-
-        // Validate multi-tenant isolation
-        if (hospitalId && invoice.hospitalId !== hospitalId) {
-          logger.warn('Webhook tenant mismatch detected', {
-            webhookHospitalId: hospitalId,
-            invoiceHospitalId: invoice.hospitalId,
-          });
-          res.status(403).json({
+        if (!normalizedHospitalId || !normalizedPatientId) {
+          res.status(400).json({
             success: false,
             error: {
-              code: 'CROSS_TENANT_ACCESS_DENIED',
-              message: 'Invoice belongs to another hospital tenant',
+              code: 'MISSING_REQUIRED_FIELD',
+              message: 'Webhook requires both hospitalId and patientId for reconciliation',
             },
             timestamp: new Date().toISOString(),
           });
           return;
         }
 
-        // Validate patient ownership
-        if (patientId && invoice.patientId.toString() !== patientId.toString()) {
-          logger.warn('Webhook patient mismatch detected', {
-            webhookPatientId: patientId,
-            invoicePatientId: invoice.patientId,
-          });
+        if (!rawGatewayId) {
           res.status(400).json({
             success: false,
             error: {
-              code: 'PATIENT_MISMATCH',
-              message: 'Invoice patient does not match webhook event patient',
+              code: 'MISSING_GATEWAY_IDENTIFIER',
+              message:
+                'Webhook requires a stable gatewayTransactionId or gatewayEventId for idempotency',
             },
             timestamp: new Date().toISOString(),
           });
           return;
         }
 
-        // Check if invoice is already settled
-        if (invoice.status === 'PAID') {
-          logger.info('Webhook received for already settled invoice', { invoiceId });
-          res.status(200).json({ received: true, status: 'already_paid' });
-          return;
+        // 2. Strict payment amount validation (never default missing/zero/invalid to balanceDue)
+        let paidAmt = NaN;
+        if (typeof amount === 'number') {
+          paidAmt = amount;
+        } else if (typeof amount === 'string' && /^\d+(\.\d+)?$/.test(amount.trim())) {
+          paidAmt = Number(amount.trim());
         }
 
-        // Check if invoice is inactive (CANCELLED or VOID)
-        if (invoice.status === 'CANCELLED' || invoice.status === 'VOID') {
-          logger.warn('Webhook received for inactive invoice', {
-            invoiceId,
-            status: invoice.status,
-          });
+        if (!Number.isFinite(paidAmt) || paidAmt <= 0) {
           res.status(400).json({
             success: false,
             error: {
-              code: 'INVOICE_INACTIVE',
-              message: `Cannot apply payment to invoice with status '${invoice.status}'`,
+              code: 'INVALID_AMOUNT',
+              message: 'Payment amount must be a finite positive number',
             },
             timestamp: new Date().toISOString(),
           });
           return;
         }
 
-        const paidAmt = Number(amount) || invoice.balanceDue;
-        if (paidAmt <= 0) {
+        // 3. Strict ISO currency format validation
+        const normalizedCurrency =
+          typeof currency === 'string' ? currency.trim().toUpperCase() : '';
+        if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
           res.status(400).json({
             success: false,
-            error: { code: 'INVALID_AMOUNT', message: 'Payment amount must be greater than 0' },
+            error: {
+              code: 'INVALID_CURRENCY',
+              message: 'Webhook requires a valid 3-letter ISO currency code',
+            },
             timestamp: new Date().toISOString(),
           });
           return;
         }
 
-        // Enforce idempotency: prevent double payment on duplicate webhooks
-        if (idempotencyKey) {
-          const existing = await PaymentTransaction.findOne({
-            hospitalId: invoice.hospitalId,
-            idempotencyKey,
-            status: 'SUCCESS',
-          });
-          if (existing) {
-            logger.info('Webhook duplicate ignored via idempotency', { idempotencyKey });
-            res.status(200).json({ received: true, status: 'already_processed' });
-            return;
-          }
-        }
+        // Sub-cent floating-point rounding tolerance (strictly < 1 cent)
+        const AMOUNT_ROUNDING_TOLERANCE = 0.009;
+        const canonicalIdempotencyKey = `${provider}:${rawGatewayId}`;
+        const MAX_TXN_RETRIES = 3;
 
-        // Create transaction safely with duplicate key protection
-        try {
-          await PaymentTransaction.create({
-            hospitalId: invoice.hospitalId,
-            invoiceId: invoice._id.toString(),
-            patientId: invoice.patientId,
-            paymentMethod: provider,
-            amount: paidAmt,
-            currency: currency || 'USD',
-            transactionReference: `WH-${Date.now()}`,
-            gatewayTransactionId: gatewayTransactionId || `gw_${Date.now()}`,
-            status: 'SUCCESS',
-            idempotencyKey,
-            recordedBy: 'GATEWAY_WEBHOOK',
-            recordedAt: new Date(),
-          });
-        } catch (txErr: any) {
-          if (txErr.code === 11000 && idempotencyKey) {
-            logger.info('Concurrent duplicate webhook caught by unique index', {
-              idempotencyKey,
+        const isTransientTxnError = (err: any): boolean =>
+          Boolean(
+            err &&
+            ((typeof err.hasErrorLabel === 'function' &&
+              err.hasErrorLabel('TransientTransactionError')) ||
+              (Array.isArray(err.errorLabels) &&
+                err.errorLabels.includes('TransientTransactionError')) ||
+              err.code === 112),
+          );
+
+        const isTransactionUnavailableError = (err: any): boolean => {
+          const msg = String(err?.message || '');
+          return (
+            err?.code === 20 ||
+            /transaction numbers are only allowed|does not support retryable writes|transactions are not supported|replica set/i.test(
+              msg,
+            )
+          );
+        };
+
+        let finalInvoiceStatus = '';
+        let responseOutcome: { status: number; body: Record<string, unknown> } | null = null;
+
+        for (let attempt = 1; attempt <= MAX_TXN_RETRIES; attempt++) {
+          let session: mongoose.ClientSession | null = null;
+          let transactionStarted = false;
+
+          try {
+            if (typeof mongoose.startSession !== 'function') {
+              responseOutcome = {
+                status: 503,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'TRANSACTION_UNAVAILABLE',
+                    message: 'Database transactions are unavailable; retry webhook later',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            session = await mongoose.startSession();
+            if (!session || typeof session.startTransaction !== 'function') {
+              responseOutcome = {
+                status: 503,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'TRANSACTION_UNAVAILABLE',
+                    message: 'Database transactions are unavailable; retry webhook later',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            session.startTransaction();
+            transactionStarted = true;
+
+            const invoice = await Invoice.findOne({
+              _id: normalizedInvoiceId,
+              isDeleted: false,
+            }).session(session);
+
+            if (!invoice) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              responseOutcome = {
+                status: 404,
+                body: {
+                  success: false,
+                  error: { code: 'INVOICE_NOT_FOUND', message: 'Invoice not found' },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            // Strict mandatory tenant validation
+            if (invoice.hospitalId !== normalizedHospitalId) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook tenant mismatch detected', {
+                provider,
+                reason: 'hospital_mismatch',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 403,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'CROSS_TENANT_ACCESS_DENIED',
+                    message: 'Invoice belongs to another hospital tenant',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            // Strict mandatory patient validation
+            if (invoice.patientId.toString() !== normalizedPatientId) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook patient mismatch detected', {
+                provider,
+                reason: 'patient_mismatch',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 400,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'PATIENT_MISMATCH',
+                    message: 'Invoice patient does not match webhook event patient',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            // Strict currency reconciliation against invoice currency
+            const expectedCurrency = (
+              typeof invoice.currency === 'string' && invoice.currency.trim()
+                ? invoice.currency.trim()
+                : 'USD'
+            ).toUpperCase();
+            if (normalizedCurrency !== expectedCurrency) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook currency mismatch detected', {
+                provider,
+                reason: 'currency_mismatch',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 400,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'CURRENCY_MISMATCH',
+                    message: `Webhook currency '${normalizedCurrency}' does not match invoice currency '${expectedCurrency}'`,
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            // Mandatory deduplication by tenant + provider + gateway event/transaction ID
+            const existing = await PaymentTransaction.findOne({
+              hospitalId: invoice.hospitalId,
+              paymentMethod: provider,
+              gatewayTransactionId: rawGatewayId,
+              status: 'SUCCESS',
+            }).session(session);
+            if (existing) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.info('Webhook duplicate ignored via gateway idempotency', {
+                provider,
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 200,
+                body: { received: true, status: 'already_processed' },
+              };
+              break;
+            }
+
+            // Check if invoice is already settled
+            if (invoice.status === 'PAID') {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.info('Webhook received for already settled invoice', {
+                provider,
+                invoiceId: normalizedInvoiceId,
+              });
+              responseOutcome = {
+                status: 200,
+                body: { received: true, status: 'already_paid' },
+              };
+              break;
+            }
+
+            // Check if invoice is inactive (CANCELLED or VOID)
+            if (invoice.status === 'CANCELLED' || invoice.status === 'VOID') {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook received for inactive invoice', {
+                provider,
+                invoiceId: normalizedInvoiceId,
+                status: invoice.status,
+              });
+              responseOutcome = {
+                status: 400,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'INVOICE_INACTIVE',
+                    message: `Cannot apply payment to invoice with status '${invoice.status}'`,
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            // Reject overpayment beyond outstanding balance + sub-cent rounding tolerance
+            if (paidAmt > invoice.balanceDue + AMOUNT_ROUNDING_TOLERANCE) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook payment exceeds invoice balance due', {
+                provider,
+                reason: 'payment_exceeds_balance',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 400,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'PAYMENT_EXCEEDS_BALANCE',
+                    message: 'Payment amount exceeds outstanding invoice balance due',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            await PaymentTransaction.create(
+              [
+                {
+                  hospitalId: invoice.hospitalId,
+                  invoiceId: invoice._id.toString(),
+                  patientId: invoice.patientId,
+                  paymentMethod: provider,
+                  amount: paidAmt,
+                  currency: normalizedCurrency,
+                  transactionReference: `WH-${Date.now()}`,
+                  gatewayTransactionId: rawGatewayId,
+                  status: 'SUCCESS',
+                  idempotencyKey: canonicalIdempotencyKey,
+                  recordedBy: 'GATEWAY_WEBHOOK',
+                  recordedAt: new Date(),
+                },
+              ],
+              { session },
+            );
+
+            invoice.paidAmount = parseFloat((invoice.paidAmount + paidAmt).toFixed(2));
+            const rawBalance = parseFloat((invoice.totalAmount - invoice.paidAmount).toFixed(2));
+            invoice.balanceDue = rawBalance <= AMOUNT_ROUNDING_TOLERANCE ? 0 : rawBalance;
+            if (invoice.balanceDue <= 0) {
+              invoice.status = 'PAID';
+              invoice.paidAt = new Date();
+            } else {
+              invoice.status = 'PARTIALLY_PAID';
+            }
+            await invoice.save({ session });
+
+            await recordAuditEvent({
+              hospitalId: invoice.hospitalId,
+              userId: 'GATEWAY_WEBHOOK',
+              userRole: 'SUPER_ADMIN',
+              action: 'BILLING_WEBHOOK_PAYMENT_PROCESSED',
+              entityType: 'Invoice',
+              entityId: invoice._id.toString(),
+              details: {
+                invoiceId: normalizedInvoiceId,
+                provider,
+                paidAmt,
+                currency: normalizedCurrency,
+                gatewayTransactionId: rawGatewayId,
+                idempotencyKey: canonicalIdempotencyKey,
+              },
+              session,
+              throwOnError: true,
             });
-            res.status(200).json({ received: true, status: 'already_processed' });
-            return;
+
+            await session.commitTransaction();
+            transactionStarted = false;
+            finalInvoiceStatus = invoice.status;
+            break;
+          } catch (txErr: any) {
+            if (session && transactionStarted) {
+              await session.abortTransaction().catch(() => undefined);
+              transactionStarted = false;
+            }
+
+            if (txErr?.code === 11000) {
+              logger.info('Concurrent duplicate webhook caught by unique index', {
+                provider,
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 200,
+                body: { received: true, status: 'already_processed' },
+              };
+              break;
+            }
+
+            if (isTransactionUnavailableError(txErr)) {
+              logger.error('Payment webhook failed closed: database transactions unavailable', {
+                provider,
+                reason: 'transaction_unavailable',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 503,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'TRANSACTION_UNAVAILABLE',
+                    message: 'Database transactions are unavailable; retry webhook later',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            if (isTransientTxnError(txErr)) {
+              if (attempt < MAX_TXN_RETRIES) {
+                continue;
+              }
+              responseOutcome = {
+                status: 503,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'TRANSACTION_CONFLICT',
+                    message: 'Concurrent transaction conflict; retry webhook later',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            throw txErr;
+          } finally {
+            if (session) {
+              if (transactionStarted) {
+                await session.abortTransaction().catch(() => undefined);
+              }
+              await session.endSession().catch(() => undefined);
+            }
           }
-          throw txErr;
         }
 
-        invoice.paidAmount = parseFloat((invoice.paidAmount + paidAmt).toFixed(2));
-        invoice.balanceDue = Math.max(
-          0,
-          parseFloat((invoice.totalAmount - invoice.paidAmount).toFixed(2)),
-        );
-        if (invoice.balanceDue <= 0) {
-          invoice.status = 'PAID';
-          invoice.paidAt = new Date();
-        } else {
-          invoice.status = 'PARTIALLY_PAID';
+        if (responseOutcome) {
+          res.status(responseOutcome.status).json(responseOutcome.body);
+          return;
         }
-        await invoice.save();
 
-        await recordAuditEvent({
-          hospitalId: invoice.hospitalId,
-          userId: 'GATEWAY_WEBHOOK',
-          userRole: 'SUPER_ADMIN',
-          action: 'BILLING_WEBHOOK_PAYMENT_PROCESSED',
-          entityType: 'Invoice',
-          entityId: invoice._id.toString(),
-          details: { invoiceId, paidAmt, gatewayTransactionId, idempotencyKey },
-        });
-
-        logger.info('Verified webhook payment applied to invoice', {
-          invoiceId,
+        logger.info('Verified webhook payment applied to invoice atomically', {
+          provider,
+          invoiceId: normalizedInvoiceId,
           amount: paidAmt,
-          status: invoice.status,
+          currency: normalizedCurrency,
+          status: finalInvoiceStatus,
         });
       }
 

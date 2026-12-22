@@ -88,6 +88,15 @@ PaymentTransactionSchema.index(
   { hospitalId: 1, idempotencyKey: 1 },
   { unique: true, sparse: true },
 );
+PaymentTransactionSchema.index(
+  { hospitalId: 1, paymentMethod: 1, gatewayTransactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      gatewayTransactionId: { $type: 'string' },
+    },
+  },
+);
 
 export const PaymentTransaction: Model<PaymentTransactionDocument> =
   (mongoose.models.PaymentTransaction as Model<PaymentTransactionDocument>) ||
