@@ -726,9 +726,9 @@ export const paymentStatuses = ['PENDING', 'SUCCESS', 'FAILED'] as const;
 export const invoiceLineItemSchema = z.object({
   itemType: z.enum(invoiceLineItemTypes),
   description: z.string().trim().min(1, 'Description is required').max(200),
-  quantity: z.number().int().min(1, 'Quantity must be at least 1').default(1),
-  unitPrice: z.number().min(0, 'Unit price cannot be negative'),
-  amount: z.number().min(0).optional(),
+  quantity: z.number().finite().int().min(1, 'Quantity must be at least 1').default(1),
+  unitPrice: z.number().finite().min(0, 'Unit price cannot be negative'),
+  amount: z.number().finite().min(0).optional(),
   referenceId: z.string().optional(),
 });
 
@@ -747,8 +747,8 @@ export const invoiceCreateSchema = z.object({
   patientId: z.string().min(1, 'Patient ID is required'),
   encounterId: z.string().optional(),
   lineItems: z.array(invoiceLineItemSchema).min(1, 'Invoice must contain at least one line item'),
-  discountAmount: z.number().min(0).default(0),
-  taxRatePercent: z.number().min(0).max(100).default(0),
+  discountAmount: z.number().finite().min(0).default(0),
+  taxRatePercent: z.number().finite().min(0).max(100).default(0),
   tpaClaim: tpaClaimSchema.optional(),
   dueDate: z.coerce.date().optional(),
 });

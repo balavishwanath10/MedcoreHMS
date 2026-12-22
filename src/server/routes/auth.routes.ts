@@ -18,7 +18,7 @@ import { authRateLimiter } from '../middleware/rateLimiter.js';
 export const authRouter = Router();
 
 // Registration & Authentication
-authRouter.post('/register', register);
+authRouter.post('/register', authRateLimiter, register);
 authRouter.post('/login', authRateLimiter, login);
 authRouter.post('/refresh', refreshToken);
 authRouter.post('/logout', logout);
@@ -29,9 +29,9 @@ authRouter.post('/reset-password', authRateLimiter, resetPassword);
 
 // OTP Verification (Email & Phone)
 authRouter.post('/send-email-otp', authRateLimiter, sendEmailOtp);
-authRouter.post('/verify-email-otp', verifyEmailOtp);
+authRouter.post('/verify-email-otp', authRateLimiter, verifyEmailOtp);
 authRouter.post('/send-phone-otp', authRateLimiter, sendPhoneOtp);
-authRouter.post('/verify-phone-otp', verifyPhoneOtp);
+authRouter.post('/verify-phone-otp', authRateLimiter, verifyPhoneOtp);
 
 // Authenticated User Context
 authRouter.get('/me', authenticateToken, getMe);

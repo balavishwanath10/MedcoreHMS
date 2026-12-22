@@ -11,7 +11,11 @@ import { Hospital } from '../models/Hospital.js';
 import { invoiceCreateSchema, paymentRecordSchema } from '../../shared/schemas/index.js';
 import { ROLES } from '../../shared/constants/roles.js';
 import { recordAuditEvent } from '../utils/auditLogger.js';
-import { normalizeIsoCurrency, resolveHospitalCurrency } from '../utils/currency.js';
+import {
+  normalizeIsoCurrency,
+  resolveHospitalCurrency,
+  roundCurrencyAmount,
+} from '../utils/currency.js';
 import { logger } from '../utils/logger.js';
 import { IInvoiceLineItem } from '../../shared/types/index.js';
 
@@ -77,22 +81,34 @@ export class BillingController {
         return;
       }
 
-      // Compute line items, subtotal, taxes, and total
+      // Compute line items, subtotal, taxes, and total strictly server-side
+      // (never trust client-supplied item.amount as authoritative)
       let subtotal = 0;
       const computedLineItems: IInvoiceLineItem[] = validated.lineItems.map((item) => {
-        const itemAmount = item.amount !== undefined ? item.amount : item.quantity * item.unitPrice;
-        subtotal += itemAmount;
+        const unitPrice = roundCurrencyAmount(item.unitPrice, invoiceCurrency);
+        const itemAmount = roundCurrencyAmount(item.quantity * unitPrice, invoiceCurrency);
+        subtotal = roundCurrencyAmount(subtotal + itemAmount, invoiceCurrency);
         return {
-          ...item,
+          itemType: item.itemType,
+          description: item.description,
+          quantity: item.quantity,
+          unitPrice,
           amount: itemAmount,
+          ...(item.referenceId !== undefined ? { referenceId: item.referenceId } : {}),
         };
       });
 
-      const discountAmount = Math.min(validated.discountAmount || 0, subtotal);
-      const taxableAmount = Math.max(0, subtotal - discountAmount);
+      const discountAmount = roundCurrencyAmount(
+        Math.min(validated.discountAmount || 0, subtotal),
+        invoiceCurrency,
+      );
+      const taxableAmount = roundCurrencyAmount(
+        Math.max(0, subtotal - discountAmount),
+        invoiceCurrency,
+      );
       const taxRate = (validated.taxRatePercent || 0) / 100;
-      const taxAmount = parseFloat((taxableAmount * taxRate).toFixed(2));
-      const totalAmount = parseFloat((taxableAmount + taxAmount).toFixed(2));
+      const taxAmount = roundCurrencyAmount(taxableAmount * taxRate, invoiceCurrency);
+      const totalAmount = roundCurrencyAmount(taxableAmount + taxAmount, invoiceCurrency);
       const balanceDue = totalAmount;
 
       // Generate invoice number with concurrency retry (e.g. INV-YYYY-XXXX)
@@ -373,65 +389,27 @@ export class BillingController {
         return;
       }
 
-      const lineItems: IInvoiceLineItem[] = [];
-
-      // 1. Consultation Service Fee
-      lineItems.push({
-        itemType: 'CONSULTATION',
-        description: `Physician Clinical Consultation (${encounter.chiefComplaint ? `CC: ${encounter.chiefComplaint}` : 'General OPD'})`,
-        quantity: 1,
-        unitPrice: 50.0,
-        amount: 50.0,
-        referenceId: encounter._id.toString(),
-      });
-
-      // 2. Aggregate Laboratory Diagnostic Orders
-      const labOrders = await LabOrder.find({
-        encounterId: encounter._id.toString(),
-        hospitalId: encounter.hospitalId,
-        isDeleted: false,
-      });
-
-      for (const order of labOrders) {
-        for (const test of order.tests) {
-          lineItems.push({
-            itemType: 'LABORATORY',
-            description: `Diagnostic Lab: ${test.testName} (${test.testCode})`,
-            quantity: 1,
-            unitPrice: 30.0,
-            amount: 30.0,
-            referenceId: order._id.toString(),
+      // Validate optional taxRatePercent strictly before computing invoice totals
+      let taxRatePercent = 0;
+      if (req.body?.taxRatePercent !== undefined) {
+        if (
+          typeof req.body.taxRatePercent !== 'number' ||
+          !Number.isFinite(req.body.taxRatePercent) ||
+          req.body.taxRatePercent < 0 ||
+          req.body.taxRatePercent > 100
+        ) {
+          res.status(400).json({
+            success: false,
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'taxRatePercent must be a finite number between 0 and 100',
+            },
+            timestamp: new Date().toISOString(),
           });
+          return;
         }
+        taxRatePercent = req.body.taxRatePercent;
       }
-
-      // 3. Aggregate Prescriptions
-      const prescriptions = await Prescription.find({
-        encounterId: encounter._id.toString(),
-        hospitalId: encounter.hospitalId,
-        isDeleted: false,
-      });
-
-      for (const rx of prescriptions) {
-        for (const item of rx.items) {
-          const qty =
-            item.durationDays * (item.frequency === 'BD' ? 2 : item.frequency === 'TDS' ? 3 : 1);
-          lineItems.push({
-            itemType: 'PHARMACY',
-            description: `Rx: ${item.medicineName} (${item.dosage})`,
-            quantity: qty,
-            unitPrice: 2.0,
-            amount: parseFloat((qty * 2.0).toFixed(2)),
-            referenceId: rx._id.toString(),
-          });
-        }
-      }
-
-      const subtotal = lineItems.reduce((acc, item) => acc + item.amount, 0);
-      const taxRate =
-        typeof req.body?.taxRatePercent === 'number' ? req.body.taxRatePercent / 100 : 0;
-      const taxAmount = parseFloat((subtotal * taxRate).toFixed(2));
-      const totalAmount = parseFloat((subtotal + taxAmount).toFixed(2));
 
       // Verify issuing hospital and resolve configured ISO 4217 currency (no silent USD fallback)
       const hospital = await Hospital.findOne({
@@ -460,6 +438,72 @@ export class BillingController {
         });
         return;
       }
+
+      const lineItems: IInvoiceLineItem[] = [];
+
+      // 1. Consultation Service Fee
+      const consultPrice = roundCurrencyAmount(50.0, invoiceCurrency);
+      lineItems.push({
+        itemType: 'CONSULTATION',
+        description: `Physician Clinical Consultation (${encounter.chiefComplaint ? `CC: ${encounter.chiefComplaint}` : 'General OPD'})`,
+        quantity: 1,
+        unitPrice: consultPrice,
+        amount: consultPrice,
+        referenceId: encounter._id.toString(),
+      });
+
+      // 2. Aggregate Laboratory Diagnostic Orders
+      const labOrders = await LabOrder.find({
+        encounterId: encounter._id.toString(),
+        hospitalId: encounter.hospitalId,
+        isDeleted: false,
+      });
+
+      const labUnitPrice = roundCurrencyAmount(30.0, invoiceCurrency);
+      for (const order of labOrders) {
+        for (const test of order.tests) {
+          lineItems.push({
+            itemType: 'LABORATORY',
+            description: `Diagnostic Lab: ${test.testName} (${test.testCode})`,
+            quantity: 1,
+            unitPrice: labUnitPrice,
+            amount: labUnitPrice,
+            referenceId: order._id.toString(),
+          });
+        }
+      }
+
+      // 3. Aggregate Prescriptions
+      const prescriptions = await Prescription.find({
+        encounterId: encounter._id.toString(),
+        hospitalId: encounter.hospitalId,
+        isDeleted: false,
+      });
+
+      const rxUnitPrice = roundCurrencyAmount(2.0, invoiceCurrency);
+      for (const rx of prescriptions) {
+        for (const item of rx.items) {
+          const duration =
+            Number.isFinite(item.durationDays) && item.durationDays > 0 ? item.durationDays : 1;
+          const qty = duration * (item.frequency === 'BD' ? 2 : item.frequency === 'TDS' ? 3 : 1);
+          lineItems.push({
+            itemType: 'PHARMACY',
+            description: `Rx: ${item.medicineName} (${item.dosage})`,
+            quantity: qty,
+            unitPrice: rxUnitPrice,
+            amount: roundCurrencyAmount(qty * rxUnitPrice, invoiceCurrency),
+            referenceId: rx._id.toString(),
+          });
+        }
+      }
+
+      const subtotal = lineItems.reduce(
+        (acc, item) => roundCurrencyAmount(acc + item.amount, invoiceCurrency),
+        0,
+      );
+      const taxRate = taxRatePercent / 100;
+      const taxAmount = roundCurrencyAmount(subtotal * taxRate, invoiceCurrency);
+      const totalAmount = roundCurrencyAmount(subtotal + taxAmount, invoiceCurrency);
 
       // Generate invoice number with collision retry
       const year = new Date().getFullYear();

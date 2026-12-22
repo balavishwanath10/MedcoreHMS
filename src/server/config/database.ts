@@ -40,15 +40,20 @@ export async function connectDatabase(): Promise<typeof mongoose | null> {
     return mongoose;
   }
 
-  // Safe logging: parse host without username/password
-  const sanitizedUri = env.MONGODB_URI.replace(/\/\/[^:]+:[^@]+@/, '//[CREDENTIALS_REDACTED]@');
+  // Safe logging: report protocol scheme only (never credentials, hostnames, database names, or URIs)
+  const lowerUri = env.MONGODB_URI.toLowerCase();
+  const protocol = lowerUri.startsWith('mongodb+srv://')
+    ? 'mongodb+srv'
+    : lowerUri.startsWith('mongodb://')
+      ? 'mongodb'
+      : 'unknown';
 
   try {
-    logger.info('Attempting MongoDB connection...', { target: sanitizedUri });
+    logger.info('Attempting MongoDB connection...', { protocol });
 
     // Event listeners
     mongoose.connection.on('connected', () => {
-      logger.info('MongoDB connection established successfully');
+      logger.info('MongoDB connection established successfully', { readyState: 1 });
     });
 
     mongoose.connection.on('error', (err: Error) => {
@@ -56,7 +61,7 @@ export async function connectDatabase(): Promise<typeof mongoose | null> {
     });
 
     mongoose.connection.on('disconnected', () => {
-      logger.warn('MongoDB disconnected');
+      logger.warn('MongoDB disconnected', { readyState: mongoose.connection.readyState });
     });
 
     const conn = await mongoose.connect(env.MONGODB_URI, {
@@ -66,12 +71,12 @@ export async function connectDatabase(): Promise<typeof mongoose | null> {
 
     return conn;
   } catch (error) {
-    const err = error as Error;
-    // Log error name and redacted message, never credentials or raw URIs
-    const redactedMessage = err.message.replace(/mongodb(\+srv)?:\/\/[^\s'"]+/gi, '[URI_REDACTED]');
+    const err = error as Error & { code?: number | string };
+    // Log error category/code only — never raw messages that may contain URIs, hosts, or credentials
     logger.error('Failed to connect to MongoDB', {
       errorName: err.name,
-      message: redactedMessage,
+      ...(err.code !== undefined ? { errorCode: err.code } : {}),
+      readyState: mongoose.connection.readyState,
     });
     // Return null rather than crashing on startup when DB is initially offline,
     // allowing health check to report status truthfully.

@@ -16,9 +16,11 @@ export interface RefreshTokenPayload extends TokenPayload {
 
 const ACCESS_TOKEN_EXPIRY = '15m';
 const REFRESH_TOKEN_EXPIRY = '7d';
+const JWT_ALGORITHM = 'HS256' as const;
 
 export function generateAccessToken(payload: TokenPayload): string {
   const options: SignOptions = {
+    algorithm: JWT_ALGORITHM,
     expiresIn: ACCESS_TOKEN_EXPIRY,
     jwtid: crypto.randomUUID(),
   };
@@ -31,6 +33,7 @@ export function generateRefreshToken(payload: TokenPayload, familyId?: string): 
     ...(familyId ? { familyId } : {}),
   };
   const options: SignOptions = {
+    algorithm: JWT_ALGORITHM,
     expiresIn: REFRESH_TOKEN_EXPIRY,
     jwtid: crypto.randomUUID(),
   };
@@ -39,7 +42,9 @@ export function generateRefreshToken(payload: TokenPayload, familyId?: string): 
 
 export function verifyAccessToken(token: string): TokenPayload {
   try {
-    const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as TokenPayload;
+    const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: [JWT_ALGORITHM],
+    }) as TokenPayload;
     return decoded;
   } catch (error) {
     const err = error as Error;
@@ -56,7 +61,9 @@ export function verifyAccessToken(token: string): TokenPayload {
 
 export function verifyRefreshToken(token: string): RefreshTokenPayload {
   try {
-    const decoded = jwt.verify(token, env.JWT_REFRESH_SECRET) as RefreshTokenPayload;
+    const decoded = jwt.verify(token, env.JWT_REFRESH_SECRET, {
+      algorithms: [JWT_ALGORITHM],
+    }) as RefreshTokenPayload;
     return decoded;
   } catch (error) {
     const err = error as Error;

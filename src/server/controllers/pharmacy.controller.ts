@@ -81,6 +81,15 @@ export class PharmacyController {
   async getBatchById(req: Request, res: Response): Promise<void> {
     try {
       const id = req.params.id as string;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        res.status(400).json({
+          success: false,
+          error: { code: 'INVALID_ID', message: 'Invalid inventory batch ID' },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
       const batch = await InventoryBatch.findOne({ _id: id, isDeleted: false });
 
       if (!batch) {
@@ -94,8 +103,7 @@ export class PharmacyController {
 
       if (
         req.user?.role !== ROLES.SUPER_ADMIN &&
-        req.user?.hospitalId &&
-        batch.hospitalId !== req.user.hospitalId
+        (!req.user?.hospitalId || batch.hospitalId !== req.user.hospitalId)
       ) {
         res.status(403).json({
           success: false,

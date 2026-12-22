@@ -21,6 +21,31 @@ import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { notificationService } from '../services/notification.service.js';
 
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+
+/**
+ * Constant-time comparison for fixed-length SHA-256 hex OTP hashes.
+ * Rejects missing or malformed hashes before invoking crypto.timingSafeEqual.
+ */
+export function isSha256HexEqual(providedHash: string, storedHash?: string | null): boolean {
+  if (
+    typeof providedHash !== 'string' ||
+    typeof storedHash !== 'string' ||
+    !SHA256_HEX_PATTERN.test(providedHash) ||
+    !SHA256_HEX_PATTERN.test(storedHash)
+  ) {
+    return false;
+  }
+
+  const providedBuf = Buffer.from(providedHash, 'hex');
+  const storedBuf = Buffer.from(storedHash, 'hex');
+  if (providedBuf.length !== 32 || storedBuf.length !== 32) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(providedBuf, storedBuf);
+}
+
 export async function register(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const validatedData = registerSchema.parse(req.body);
@@ -563,7 +588,7 @@ export async function verifyEmailOtp(
 
     const providedHash = crypto.createHash('sha256').update(validatedData.otp).digest('hex');
 
-    if (providedHash !== user.emailOtpHash) {
+    if (!isSha256HexEqual(providedHash, user.emailOtpHash)) {
       user.emailOtpAttempts = (user.emailOtpAttempts || 0) + 1;
       await user.save();
 
@@ -694,7 +719,7 @@ export async function verifyPhoneOtp(
 
     const providedHash = crypto.createHash('sha256').update(validatedData.otp).digest('hex');
 
-    if (providedHash !== user.phoneOtpHash) {
+    if (!isSha256HexEqual(providedHash, user.phoneOtpHash)) {
       user.phoneOtpAttempts = (user.phoneOtpAttempts || 0) + 1;
       await user.save();
 

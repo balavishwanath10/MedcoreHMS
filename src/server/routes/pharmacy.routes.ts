@@ -8,11 +8,13 @@ import { ROLES } from '../../shared/constants/roles.js';
 const router = Router();
 const pharmacyController = new PharmacyController();
 
-// Query inventory batches and 30-day expiring stock (Accessible by hospital clinical & pharmacy staff)
+// Query inventory batches and 30-day expiring stock
+// Strictly aligned with docs/ROLE_PERMISSION_MATRIX.md (Pharmacy Inventory: R = PHARMACIST, HOSPITAL_ADMIN, ACCOUNTANT)
 router.get(
   '/batches',
   authenticateToken,
   requireTenant,
+  requireRole(ROLES.PHARMACIST, ROLES.HOSPITAL_ADMIN, ROLES.ACCOUNTANT),
   pharmacyController.getBatches.bind(pharmacyController),
 );
 
@@ -20,6 +22,7 @@ router.get(
   '/batches/expiring',
   authenticateToken,
   requireTenant,
+  requireRole(ROLES.PHARMACIST, ROLES.HOSPITAL_ADMIN, ROLES.ACCOUNTANT),
   pharmacyController.getExpiringBatches.bind(pharmacyController),
 );
 
@@ -27,6 +30,7 @@ router.get(
   '/batches/:id',
   authenticateToken,
   requireTenant,
+  requireRole(ROLES.PHARMACIST, ROLES.HOSPITAL_ADMIN, ROLES.ACCOUNTANT),
   pharmacyController.getBatchById.bind(pharmacyController),
 );
 
