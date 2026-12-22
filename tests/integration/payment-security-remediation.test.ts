@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { app } from '../../src/server/app.js';
@@ -6,6 +6,8 @@ import { makeRequest } from '../utils/inMemoryTestClient.js';
 import { Invoice } from '../../src/server/models/Invoice.js';
 import { PaymentTransaction } from '../../src/server/models/PaymentTransaction.js';
 import { AuditLog } from '../../src/server/models/AuditLog.js';
+import { BillingController } from '../../src/server/controllers/billing.controller.js';
+import { logger } from '../../src/server/utils/logger.js';
 import { generateAccessToken } from '../../src/server/utils/jwt.js';
 import { ROLES, UserRole } from '../../src/shared/constants/roles.js';
 
@@ -21,8 +23,25 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
   const invoiceId = new mongoose.Types.ObjectId().toString();
   const transactionId = new mongoose.Types.ObjectId().toString();
 
-  const webhookSecret =
-    process.env.PAYMENT_WEBHOOK_SECRET || 'whsec_medcore_payment_webhook_secret';
+  const stripeSecret = 'whsec_test_stripe_isolated_secret';
+  const razorpaySecret = 'whsec_test_razorpay_isolated_secret';
+  const originalEnvSnapshot = { ...process.env };
+
+  const signStripe = (
+    rawPayload: string,
+    secret: string = stripeSecret,
+    timestamp: number = Math.floor(Date.now() / 1000),
+  ) => {
+    const hash = crypto
+      .createHmac('sha256', secret)
+      .update(`${timestamp}.${rawPayload}`)
+      .digest('hex');
+    return `t=${timestamp},v1=${hash}`;
+  };
+
+  const signRazorpay = (rawPayload: string, secret: string = razorpaySecret) => {
+    return crypto.createHmac('sha256', secret).update(rawPayload).digest('hex');
+  };
 
   const createToken = (
     role: UserRole,
@@ -39,6 +58,13 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    process.env.STRIPE_WEBHOOK_SECRET = stripeSecret;
+    process.env.RAZORPAY_WEBHOOK_SECRET = razorpaySecret;
+    delete process.env.PAYMENT_WEBHOOK_SECRET;
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnvSnapshot };
   });
 
   describe('Cryptographic Webhook Signature Verification (Stripe & Razorpay)', () => {
@@ -51,6 +77,132 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
 
       expect(res.statusCode).toBe(400);
       expect(res.body.error.code).toBe('MISSING_SIGNATURE');
+    });
+
+    it('should reject legacy x-webhook-signature header alone (400 MISSING_SIGNATURE)', async () => {
+      const payload = { type: 'payment.captured', data: { invoiceId, amount: 100 } };
+      const sig = signRazorpay(JSON.stringify(payload));
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: { 'x-webhook-signature': sig },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error.code).toBe('MISSING_SIGNATURE');
+    });
+
+    it('should reject request with both stripe-signature and x-razorpay-signature as ambiguous (400)', async () => {
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 100 } };
+      const rawPayload = JSON.stringify(payload);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: {
+          'stripe-signature': signStripe(rawPayload),
+          'x-razorpay-signature': signRazorpay(rawPayload),
+        },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error.code).toBe('AMBIGUOUS_WEBHOOK_PROVIDER');
+    });
+
+    it('should reject Razorpay webhook when RAZORPAY_WEBHOOK_SECRET is missing even if STRIPE_WEBHOOK_SECRET exists (503)', async () => {
+      delete process.env.RAZORPAY_WEBHOOK_SECRET;
+      const payload = { type: 'payment.captured', data: { invoiceId, amount: 100 } };
+      const rawPayload = JSON.stringify(payload);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: {
+          'x-razorpay-signature': signRazorpay(rawPayload, stripeSecret),
+        },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error.code).toBe('WEBHOOK_NOT_CONFIGURED');
+    });
+
+    it('should reject Stripe webhook when STRIPE_WEBHOOK_SECRET is missing even if RAZORPAY_WEBHOOK_SECRET exists (503)', async () => {
+      delete process.env.STRIPE_WEBHOOK_SECRET;
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 100 } };
+      const rawPayload = JSON.stringify(payload);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: {
+          'stripe-signature': signStripe(rawPayload, razorpaySecret),
+        },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error.code).toBe('WEBHOOK_NOT_CONFIGURED');
+    });
+
+    it('should NOT authorize either provider using shared PAYMENT_WEBHOOK_SECRET alone (503)', async () => {
+      delete process.env.STRIPE_WEBHOOK_SECRET;
+      delete process.env.RAZORPAY_WEBHOOK_SECRET;
+      process.env.PAYMENT_WEBHOOK_SECRET = 'shared_secret_that_must_be_ignored';
+
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 100 } };
+      const rawPayload = JSON.stringify(payload);
+
+      const stripeRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(rawPayload, process.env.PAYMENT_WEBHOOK_SECRET) },
+        body: payload,
+      });
+      expect(stripeRes.statusCode).toBe(503);
+      expect(stripeRes.body.error.code).toBe('WEBHOOK_NOT_CONFIGURED');
+
+      const rzpRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: {
+          'x-razorpay-signature': signRazorpay(rawPayload, process.env.PAYMENT_WEBHOOK_SECRET),
+        },
+        body: payload,
+      });
+      expect(rzpRes.statusCode).toBe(503);
+      expect(rzpRes.body.error.code).toBe('WEBHOOK_NOT_CONFIGURED');
+    });
+
+    it('should reject webhook in production when req.rawBody is unavailable (400 RAW_BODY_REQUIRED)', async () => {
+      process.env.NODE_ENV = 'production';
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 100 } };
+      const rawPayload = JSON.stringify(payload);
+
+      const status = vi.fn().mockReturnThis();
+      const json = vi.fn();
+      const req: any = {
+        headers: {
+          'stripe-signature': signStripe(rawPayload),
+          'x-request-id': 'req-missing-raw-001',
+        },
+        body: payload, // rawBody intentionally absent!
+      };
+      const res: any = { status, json };
+
+      const controller = new BillingController();
+      await controller.handlePaymentWebhook(req, res);
+
+      expect(status).toHaveBeenCalledWith(400);
+      expect(json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          success: false,
+          error: expect.objectContaining({ code: 'RAW_BODY_REQUIRED' }),
+        }),
+      );
     });
 
     it('should verify standard Stripe header with timestamp and v1 signature (200)', async () => {
@@ -66,13 +218,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       };
 
       const rawPayload = JSON.stringify(payload);
-      const timestamp = Math.floor(Date.now() / 1000);
-      const signatureHash = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(`${timestamp}.${rawPayload}`)
-        .digest('hex');
-
-      const stripeSignatureHeader = `t=${timestamp},v1=${signatureHash}`;
+      const stripeSignatureHeader = signStripe(rawPayload);
 
       const mockInvoice: any = {
         _id: invoiceId,
@@ -110,6 +256,58 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(mockInvoice.save).toHaveBeenCalled();
     });
 
+    it('should accept Stripe header with multiple v1 signatures when one matches (200)', async () => {
+      const payload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 120.0,
+          gatewayTransactionId: 'pi_multi_v1_001',
+          idempotencyKey: 'wh_multi_v1_001',
+          hospitalId: hospitalAId,
+        },
+      };
+
+      const rawPayload = JSON.stringify(payload);
+      const timestamp = Math.floor(Date.now() / 1000);
+      const invalidV1 = 'a'.repeat(64);
+      const validV1 = crypto
+        .createHmac('sha256', stripeSecret)
+        .update(`${timestamp}.${rawPayload}`)
+        .digest('hex');
+
+      const mockInvoice: any = {
+        _id: invoiceId,
+        hospitalId: hospitalAId,
+        patientId: patientProfileId,
+        totalAmount: 120.0,
+        paidAmount: 0,
+        balanceDue: 120.0,
+        status: 'ISSUED',
+        isDeleted: false,
+        save: vi.fn().mockImplementation(async function (this: any) {
+          return this;
+        }),
+      };
+
+      vi.spyOn(Invoice, 'findOne').mockResolvedValue(mockInvoice);
+      vi.spyOn(PaymentTransaction, 'findOne').mockResolvedValue(null);
+      vi.spyOn(PaymentTransaction, 'create').mockResolvedValue({ _id: transactionId } as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValue({} as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: {
+          'stripe-signature': `t=${timestamp},v1=${invalidV1},v1=${validV1}`,
+        },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.status).toBe('processed');
+    });
+
     it('should reject Stripe webhook replay attack with expired timestamp > 300s (401)', async () => {
       const payload = {
         type: 'payment_intent.succeeded',
@@ -120,19 +318,13 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       };
 
       const rawPayload = JSON.stringify(payload);
-      const staleTimestamp = Math.floor(Date.now() / 1000) - 400; // 400s old (> 300s tolerance)
-      const staleSignature = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(`${staleTimestamp}.${rawPayload}`)
-        .digest('hex');
-
-      const stripeSignatureHeader = `t=${staleTimestamp},v1=${staleSignature}`;
+      const staleTimestamp = Math.floor(Date.now() / 1000) - 400;
 
       const res = await makeRequest(app, {
         method: 'POST',
         url: '/api/billing/webhook/stripe',
         headers: {
-          'stripe-signature': stripeSignatureHeader,
+          'stripe-signature': signStripe(rawPayload, stripeSecret, staleTimestamp),
         },
         body: payload,
       });
@@ -141,17 +333,32 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(res.body.error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
     });
 
+    it('should reject malformed non-numeric Stripe timestamps (401)', async () => {
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 100.0 } };
+      const fakeHash = 'b'.repeat(64);
+
+      for (const badTs of ['12345abc', '1234.56', '-999', 'not-a-number']) {
+        const res = await makeRequest(app, {
+          method: 'POST',
+          url: '/api/billing/webhook/stripe',
+          headers: {
+            'stripe-signature': `t=${badTs},v1=${fakeHash}`,
+          },
+          body: payload,
+        });
+
+        expect(res.statusCode).toBe(401);
+        expect(res.body.error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
+      }
+    });
+
     it('should reject tampered payload when signature does not match (401)', async () => {
       const originalPayload = {
         type: 'payment_intent.succeeded',
         data: { invoiceId, amount: 100.0 },
       };
 
-      const timestamp = Math.floor(Date.now() / 1000);
-      const signatureHash = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(`${timestamp}.${JSON.stringify(originalPayload)}`)
-        .digest('hex');
+      const header = signStripe(JSON.stringify(originalPayload));
 
       const tamperedPayload = {
         type: 'payment_intent.succeeded',
@@ -162,7 +369,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         method: 'POST',
         url: '/api/billing/webhook/stripe',
         headers: {
-          'stripe-signature': `t=${timestamp},v1=${signatureHash}`,
+          'stripe-signature': header,
         },
         body: tamperedPayload,
       });
@@ -171,7 +378,33 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(res.body.error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
     });
 
-    it('should verify Razorpay webhook via x-razorpay-signature header (200)', async () => {
+    it('should reject invalid signatures without logging signature values, secrets, or raw payloads', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn');
+      const sensitiveSig = 'c'.repeat(64);
+      const payload = { type: 'payment_intent.succeeded', data: { invoiceId, amount: 777.77 } };
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: {
+          'stripe-signature': `t=${Math.floor(Date.now() / 1000)},v1=${sensitiveSig}`,
+          'x-request-id': 'req-log-safety-001',
+        },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(401);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const loggedStr = JSON.stringify(warnSpy.mock.calls[0]);
+      expect(loggedStr).not.toContain(sensitiveSig);
+      expect(loggedStr).not.toContain(stripeSecret);
+      expect(loggedStr).not.toContain('777.77');
+      expect(loggedStr).not.toContain('receivedSignature');
+      expect(loggedStr).toContain('STRIPE');
+      expect(loggedStr).toContain('req-log-safety-001');
+    });
+
+    it('should verify Razorpay webhook via x-razorpay-signature header using RAZORPAY_WEBHOOK_SECRET (200)', async () => {
       const payload = {
         type: 'payment.captured',
         data: {
@@ -183,11 +416,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const rzpSignature = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(rawPayload)
-        .digest('hex');
+      const rzpSignature = signRazorpay(JSON.stringify(payload));
 
       const mockInvoice: any = {
         _id: invoiceId,
@@ -234,8 +463,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const sig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+      const sig = signStripe(JSON.stringify(payload));
 
       const mockInvoice: any = {
         _id: invoiceId,
@@ -272,8 +500,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const sig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+      const sig = signStripe(JSON.stringify(payload));
 
       const mockInvoice: any = {
         _id: invoiceId,
@@ -306,8 +533,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const sig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+      const sig = signStripe(JSON.stringify(payload));
 
       const paidInvoice: any = {
         _id: invoiceId,
@@ -339,8 +565,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const sig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+      const sig = signStripe(JSON.stringify(payload));
 
       const cancelledInvoice: any = {
         _id: invoiceId,
@@ -373,8 +598,7 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
         },
       };
 
-      const rawPayload = JSON.stringify(payload);
-      const sig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+      const sig = signStripe(JSON.stringify(payload));
 
       const mockInvoice: any = {
         _id: invoiceId,

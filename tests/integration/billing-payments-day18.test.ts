@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { app } from '../../src/server/app.js';
@@ -405,8 +405,21 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
   });
 
   describe('POST /api/billing/webhook/stripe (Cryptographic Webhook Verification)', () => {
-    const webhookSecret =
-      process.env.PAYMENT_WEBHOOK_SECRET || 'whsec_medcore_payment_webhook_secret';
+    const stripeWebhookSecret = 'whsec_test_day18_stripe_only_secret';
+    let originalStripeSecret: string | undefined;
+
+    beforeEach(() => {
+      originalStripeSecret = process.env.STRIPE_WEBHOOK_SECRET;
+      process.env.STRIPE_WEBHOOK_SECRET = stripeWebhookSecret;
+    });
+
+    afterEach(() => {
+      if (originalStripeSecret === undefined) {
+        delete process.env.STRIPE_WEBHOOK_SECRET;
+      } else {
+        process.env.STRIPE_WEBHOOK_SECRET = originalStripeSecret;
+      }
+    });
 
     it('should reject webhook request missing signature header', async () => {
       const res = await makeRequest(app, {
@@ -446,10 +459,12 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
       };
 
       const rawPayload = JSON.stringify(payload);
-      const validSignature = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(rawPayload)
+      const timestamp = Math.floor(Date.now() / 1000);
+      const sigHash = crypto
+        .createHmac('sha256', stripeWebhookSecret)
+        .update(`${timestamp}.${rawPayload}`)
         .digest('hex');
+      const validSignature = `t=${timestamp},v1=${sigHash}`;
 
       const mockInvoice: any = {
         _id: invoiceId,

@@ -52,9 +52,9 @@ describe('Day 29 Production-Readiness Security Guards (100% Offline)', () => {
     expect(envSchema.safeParse({ NODE_ENV: 'test' }).success).toBe(true);
   });
 
-  it('fails closed with 503 WEBHOOK_NOT_CONFIGURED when production webhook secret is absent', async () => {
+  it('fails closed with 503 WEBHOOK_NOT_CONFIGURED when provider webhook secret is absent (ignores shared PAYMENT_WEBHOOK_SECRET)', async () => {
     process.env.NODE_ENV = 'production';
-    delete process.env.PAYMENT_WEBHOOK_SECRET;
+    process.env.PAYMENT_WEBHOOK_SECRET = 'shared_legacy_secret_must_not_authorize';
     delete process.env.STRIPE_WEBHOOK_SECRET;
     delete process.env.RAZORPAY_WEBHOOK_SECRET;
 

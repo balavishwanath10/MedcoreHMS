@@ -702,18 +702,44 @@ export class BillingController {
 
   /**
    * Cryptographically verified webhook processor for online payment gateways (Stripe / Razorpay).
-   * Verifies HMAC-SHA256 signature, validates tenant/invoice reconciliation, enforces idempotency, and updates invoice.
+   * Enforces strict provider identification, provider-specific secrets, exact raw-body HMAC verification,
+   * safe logging (no secrets/signatures/payloads), tenant/invoice reconciliation, and idempotency.
    */
   async handlePaymentWebhook(req: Request, res: Response): Promise<void> {
+    const requestIdHeader = req.headers['x-request-id'];
+    const requestId =
+      typeof requestIdHeader === 'string' && requestIdHeader.trim()
+        ? requestIdHeader.trim()
+        : undefined;
+    const isValidHexSha256 = (value: string): boolean => /^[0-9a-f]{64}$/i.test(value);
+
     try {
-      const stripeHeader = req.headers['stripe-signature'] as string | undefined;
-      const razorpayHeader = (req.headers['x-razorpay-signature'] ||
-        req.headers['x-webhook-signature']) as string | undefined;
+      const rawStripeHeader = req.headers['stripe-signature'];
+      const rawRazorpayHeader = req.headers['x-razorpay-signature'];
 
-      const signatureHeader = stripeHeader || razorpayHeader;
+      const hasStripeHeader = rawStripeHeader !== undefined;
+      const hasRazorpayHeader = rawRazorpayHeader !== undefined;
 
-      // Verify signature header exists
-      if (!signatureHeader) {
+      // Reject ambiguous requests containing both provider signature headers
+      if (hasStripeHeader && hasRazorpayHeader) {
+        logger.warn('Webhook rejected due to ambiguous provider headers', {
+          provider: 'ambiguous',
+          reason: 'multiple_provider_headers',
+          ...(requestId ? { requestId } : {}),
+        });
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'AMBIGUOUS_WEBHOOK_PROVIDER',
+            message: 'Request must include only one supported provider signature header',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // Legacy x-webhook-signature is intentionally not supported
+      if (!hasStripeHeader && !hasRazorpayHeader) {
         res.status(400).json({
           success: false,
           error: { code: 'MISSING_SIGNATURE', message: 'Webhook signature header missing' },
@@ -722,86 +748,14 @@ export class BillingController {
         return;
       }
 
-      const configuredSecret =
-        process.env.PAYMENT_WEBHOOK_SECRET ||
-        (stripeHeader ? process.env.STRIPE_WEBHOOK_SECRET : undefined) ||
-        (razorpayHeader ? process.env.RAZORPAY_WEBHOOK_SECRET : undefined) ||
-        process.env.STRIPE_WEBHOOK_SECRET;
+      const provider: 'STRIPE' | 'RAZORPAY' = hasStripeHeader ? 'STRIPE' : 'RAZORPAY';
+      const rawHeaderValue = hasStripeHeader ? rawStripeHeader : rawRazorpayHeader;
 
-      if (!configuredSecret && process.env.NODE_ENV === 'production') {
-        logger.error('Payment webhook rejected: no webhook secret configured in production');
-        res.status(503).json({
-          success: false,
-          error: {
-            code: 'WEBHOOK_NOT_CONFIGURED',
-            message: 'Payment webhook verification secret is not configured',
-          },
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
-
-      const secret = configuredSecret || 'whsec_medcore_payment_webhook_secret';
-
-      const rawPayload = req.rawBody
-        ? req.rawBody.toString('utf8')
-        : typeof req.body === 'string'
-          ? req.body
-          : JSON.stringify(req.body);
-
-      let isSignatureValid = false;
-
-      // 1. Standard Stripe signature format: t=...,v1=...
-      if (stripeHeader && stripeHeader.includes('t=') && stripeHeader.includes('v1=')) {
-        const parts = stripeHeader.split(',');
-        const tPart = parts.find((p) => p.trim().startsWith('t='));
-        const v1Parts = parts
-          .filter((p) => p.trim().startsWith('v1='))
-          .map((p) => p.trim().substring(3));
-
-        if (tPart && v1Parts.length > 0) {
-          const timestamp = parseInt(tPart.trim().substring(2), 10);
-          const nowSec = Math.floor(Date.now() / 1000);
-          // Replay attack tolerance check (300 seconds)
-          if (!isNaN(timestamp) && Math.abs(nowSec - timestamp) <= 300) {
-            const expectedSig = crypto
-              .createHmac('sha256', secret)
-              .update(`${timestamp}.${rawPayload}`)
-              .digest('hex');
-
-            const expectedBuf = Buffer.from(expectedSig, 'hex');
-            for (const v1 of v1Parts) {
-              const v1Buf = Buffer.from(v1, 'hex');
-              if (
-                v1Buf.length === expectedBuf.length &&
-                crypto.timingSafeEqual(v1Buf, expectedBuf)
-              ) {
-                isSignatureValid = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      // 2. Direct HMAC-SHA256 check (Razorpay, fallback x-webhook-signature, or raw Stripe hex)
-      if (!isSignatureValid) {
-        const expectedSig = crypto.createHmac('sha256', secret).update(rawPayload).digest('hex');
-
-        const expectedBuf = Buffer.from(expectedSig, 'hex');
-        const cleanHeader = signatureHeader.trim();
-        const headerBuf = Buffer.from(cleanHeader, 'hex');
-        if (
-          headerBuf.length === expectedBuf.length &&
-          crypto.timingSafeEqual(headerBuf, expectedBuf)
-        ) {
-          isSignatureValid = true;
-        }
-      }
-
-      if (!isSignatureValid) {
+      if (typeof rawHeaderValue !== 'string' || !rawHeaderValue.trim()) {
         logger.warn('Webhook rejected due to invalid cryptographic signature', {
-          receivedSignature: signatureHeader,
+          provider,
+          reason: 'malformed_signature_header',
+          ...(requestId ? { requestId } : {}),
         });
         res.status(401).json({
           success: false,
@@ -814,8 +768,154 @@ export class BillingController {
         return;
       }
 
-      const event = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-      const { type, data } = event;
+      const signatureHeader = rawHeaderValue.trim();
+
+      // Strict provider-specific secret selection (no shared fallback, no cross-provider fallback, no hardcoded default)
+      const configuredSecret =
+        provider === 'STRIPE'
+          ? process.env.STRIPE_WEBHOOK_SECRET?.trim()
+          : process.env.RAZORPAY_WEBHOOK_SECRET?.trim();
+
+      if (!configuredSecret) {
+        logger.error('Payment webhook rejected: provider webhook secret is not configured', {
+          provider,
+          reason: 'missing_provider_secret',
+          ...(requestId ? { requestId } : {}),
+        });
+        res.status(503).json({
+          success: false,
+          error: {
+            code: 'WEBHOOK_NOT_CONFIGURED',
+            message: 'Payment webhook verification secret is not configured for this provider',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // Require exact raw request body bytes captured before JSON parsing (never JSON.stringify(req.body))
+      const rawBody: Buffer | undefined = Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined;
+      if (!rawBody) {
+        logger.warn('Webhook rejected because raw request body is unavailable', {
+          provider,
+          reason: 'raw_body_unavailable',
+          ...(requestId ? { requestId } : {}),
+        });
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'RAW_BODY_REQUIRED',
+            message: 'Exact raw request body is required for webhook signature verification',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      let isSignatureValid = false;
+      let rejectionReason = 'signature_mismatch';
+
+      if (provider === 'STRIPE') {
+        // Strict Stripe signature format: t=<digits>,v1=<64-hex>[,v1=<64-hex>...]
+        const parts = signatureHeader.split(',').map((p) => p.trim());
+        const tParts = parts.filter((p) => p.startsWith('t='));
+        const v1Parts = parts.filter((p) => p.startsWith('v1=')).map((p) => p.substring(3).trim());
+
+        if (tParts.length !== 1 || v1Parts.length === 0) {
+          rejectionReason = 'malformed_stripe_header';
+        } else {
+          const timestampStr = tParts[0].substring(2).trim();
+          if (!/^\d+$/.test(timestampStr)) {
+            rejectionReason = 'malformed_stripe_timestamp';
+          } else {
+            const timestamp = Number(timestampStr);
+            const nowSec = Math.floor(Date.now() / 1000);
+            if (!Number.isSafeInteger(timestamp) || Math.abs(nowSec - timestamp) > 300) {
+              rejectionReason = 'expired_stripe_timestamp';
+            } else {
+              const signedPayload = Buffer.concat([
+                Buffer.from(`${timestampStr}.`, 'utf8'),
+                rawBody,
+              ]);
+              const expectedSig = crypto
+                .createHmac('sha256', configuredSecret)
+                .update(signedPayload)
+                .digest('hex');
+              const expectedBuf = Buffer.from(expectedSig, 'hex');
+
+              for (const v1 of v1Parts) {
+                if (!isValidHexSha256(v1)) {
+                  continue;
+                }
+                const v1Buf = Buffer.from(v1, 'hex');
+                if (
+                  v1Buf.length === expectedBuf.length &&
+                  crypto.timingSafeEqual(v1Buf, expectedBuf)
+                ) {
+                  isSignatureValid = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Strict Razorpay HMAC-SHA256 verification against exact raw request body bytes
+        if (!isValidHexSha256(signatureHeader)) {
+          rejectionReason = 'malformed_razorpay_signature';
+        } else {
+          const expectedSig = crypto
+            .createHmac('sha256', configuredSecret)
+            .update(rawBody)
+            .digest('hex');
+          const expectedBuf = Buffer.from(expectedSig, 'hex');
+          const headerBuf = Buffer.from(signatureHeader, 'hex');
+
+          if (
+            headerBuf.length === expectedBuf.length &&
+            crypto.timingSafeEqual(headerBuf, expectedBuf)
+          ) {
+            isSignatureValid = true;
+          }
+        }
+      }
+
+      if (!isSignatureValid) {
+        logger.warn('Webhook rejected due to invalid cryptographic signature', {
+          provider,
+          reason: rejectionReason,
+          ...(requestId ? { requestId } : {}),
+        });
+        res.status(401).json({
+          success: false,
+          error: {
+            code: 'INVALID_WEBHOOK_SIGNATURE',
+            message: 'Webhook signature verification failed',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // Parse event strictly AFTER successful signature verification
+      let event: any;
+      try {
+        event = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        logger.warn('Webhook rejected due to invalid JSON payload after signature check', {
+          provider,
+          reason: 'invalid_json_payload',
+          ...(requestId ? { requestId } : {}),
+        });
+        res.status(400).json({
+          success: false,
+          error: { code: 'INVALID_PAYLOAD', message: 'Webhook body must be valid JSON' },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const { type, data } = event || {};
 
       if (
         type === 'payment_intent.succeeded' ||
@@ -939,7 +1039,7 @@ export class BillingController {
             hospitalId: invoice.hospitalId,
             invoiceId: invoice._id.toString(),
             patientId: invoice.patientId,
-            paymentMethod: type.includes('stripe') || stripeHeader ? 'STRIPE' : 'RAZORPAY',
+            paymentMethod: provider,
             amount: paidAmt,
             currency: currency || 'USD',
             transactionReference: `WH-${Date.now()}`,
