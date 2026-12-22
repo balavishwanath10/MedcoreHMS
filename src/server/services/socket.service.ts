@@ -3,6 +3,7 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import { verifyAccessToken } from '../utils/jwt.js';
 import { logger } from '../utils/logger.js';
 import { env } from '../config/env.js';
+import { buildAllowedOrigins } from '../utils/cors.js';
 
 interface AuthenticatedSocket extends Socket {
   user?: {
@@ -25,15 +26,11 @@ class SocketService {
       return this.io;
     }
 
-    const allowedOrigins =
-      env.NODE_ENV === 'production'
-        ? [env.CLIENT_URL]
-        : [
-            env.CLIENT_URL,
-            'http://localhost:5173',
-            'http://localhost:3000',
-            'http://127.0.0.1:5173',
-          ];
+    const allowedOrigins = buildAllowedOrigins({
+      nodeEnv: env.NODE_ENV,
+      clientUrl: env.CLIENT_URL,
+      renderExternalUrl: env.RENDER_EXTERNAL_URL,
+    });
 
     this.io = new SocketIOServer(httpServer, {
       cors: {

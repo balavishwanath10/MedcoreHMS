@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { normalizeOrigin } from '../utils/cors.js';
 
 dotenv.config();
 
@@ -12,6 +13,7 @@ export const envSchema = z
     NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
     PORT: z.coerce.number().default(5000),
     CLIENT_URL: z.string().default('http://localhost:5173'),
+    RENDER_EXTERNAL_URL: z.string().optional(),
     MONGODB_URI: z.string().default(DEV_MONGODB_URI_DEFAULT),
     JWT_ACCESS_SECRET: z.string().default(DEV_JWT_ACCESS_DEFAULT),
     JWT_REFRESH_SECRET: z.string().default(DEV_JWT_REFRESH_DEFAULT),
@@ -60,6 +62,14 @@ export const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['MONGODB_URI'],
         message: 'Production MONGODB_URI must be explicitly configured to a remote database.',
+      });
+    }
+
+    if (!normalizeOrigin(data.CLIENT_URL)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CLIENT_URL'],
+        message: 'Production CLIENT_URL must be a valid HTTP(S) origin URL (not wildcard).',
       });
     }
   });

@@ -1,6 +1,5 @@
 import express from 'express';
 import helmet from 'helmet';
-import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import path from 'path';
 import fs from 'fs';
@@ -9,6 +8,7 @@ import swaggerUi from 'swagger-ui-express';
 import { env } from './config/env.js';
 import { openApiSpec } from './config/openapi.js';
 import { logger } from './utils/logger.js';
+import { buildAllowedOrigins, createApiCorsMiddleware } from './utils/cors.js';
 import { apiRouter } from './routes/index.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 
@@ -29,27 +29,15 @@ app.use(
   }),
 );
 
-// CORS configuration - strict allow-list (production restricts to configured CLIENT_URL only)
-const allowedOrigins =
-  env.NODE_ENV === 'production'
-    ? [env.CLIENT_URL]
-    : [env.CLIENT_URL, 'http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173'];
+// Strict CORS allow-list scoped to /api only so same-origin static frontend assets
+// (/assets/*.js, /assets/*.css, SPA HTML) are never blocked when browsers send an Origin header.
+export const allowedOrigins = buildAllowedOrigins({
+  nodeEnv: env.NODE_ENV,
+  clientUrl: env.CLIENT_URL,
+  renderExternalUrl: env.RENDER_EXTERNAL_URL,
+});
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        callback(new Error(`Origin ${origin} not allowed by CORS`));
-      }
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Hospital-Id'],
-  }),
-);
+app.use('/api', createApiCorsMiddleware(allowedOrigins));
 
 // Body parsing
 app.use(
@@ -88,7 +76,7 @@ app.all('/api/*', notFoundHandler);
 const distClientPath = path.resolve(__dirname, '../client');
 const clientIndexHtml = path.resolve(distClientPath, 'index.html');
 
-if (fs.existsSync(distClientPath)) {
+if (fs.existsSync(clientIndexHtml)) {
   // Serve static assets from dist/client
   app.use(express.static(distClientPath));
 
