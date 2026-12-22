@@ -26,8 +26,21 @@ healthRouter.get('/health', (_req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
   };
 
-  // We return 200 with degraded status if app is running but DB disconnected,
-  // or 503 if strict healthy required. Degraded status allows monitoring systems
-  // to inspect the diagnostic report without total request failure.
-  res.status(isDbConnected ? 200 : 200).json(responseBody);
+  // Degraded status returns 200 on /api/health for diagnostic visibility.
+  res.status(200).json(responseBody);
+});
+
+// Strict readiness probe for Render / orchestrators (returns 503 when database is disconnected)
+healthRouter.get('/health/ready', (_req: Request, res: Response) => {
+  const dbStatus = getDatabaseStatus();
+  const isDbConnected = dbStatus.status === 'connected';
+  res.status(isDbConnected ? 200 : 503).json({
+    success: isDbConnected,
+    data: {
+      status: isDbConnected ? 'ready' : 'not_ready',
+      database: dbStatus,
+      environment: env.NODE_ENV,
+    },
+    timestamp: new Date().toISOString(),
+  });
 });

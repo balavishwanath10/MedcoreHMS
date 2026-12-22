@@ -498,6 +498,13 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
       vi.spyOn(Invoice, 'findOne').mockReturnValue({
         session: vi.fn().mockResolvedValue(mockInvoice),
       } as any);
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockImplementation((async (
+        _filter: any,
+        update: any,
+      ) => {
+        Object.assign(mockInvoice, update.$set);
+        return mockInvoice;
+      }) as any);
       vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
 
       const res = await makeRequest(app, {
@@ -514,7 +521,14 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
       expect(mockInvoice.status).toBe('PAID');
       expect(mockInvoice.paidAmount).toBe(150.0);
       expect(mockInvoice.balanceDue).toBe(0);
-      expect(mockInvoice.save).toHaveBeenCalledWith({ session: fakeSession });
+      expect(Invoice.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+        }),
+        expect.objectContaining({ $set: expect.objectContaining({ status: 'PAID' }) }),
+        { session: fakeSession, new: true },
+      );
       expect(fakeSession.commitTransaction).toHaveBeenCalledTimes(1);
       expect(fakeSession.endSession).toHaveBeenCalledTimes(1);
     });

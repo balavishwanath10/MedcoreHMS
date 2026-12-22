@@ -250,6 +250,10 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       const session = makeMockSession();
       vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
       vi.spyOn(Invoice, 'findOne').mockReturnValue(mockSessionQuery(mockInvoice));
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockImplementation((async (_f: any, update: any) => {
+        Object.assign(mockInvoice, update.$set);
+        return mockInvoice;
+      }) as any);
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
       vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
       vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
@@ -268,7 +272,11 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(res.body.status).toBe('processed');
       expect(mockInvoice.status).toBe('PAID');
       expect(mockInvoice.balanceDue).toBe(0);
-      expect(mockInvoice.save).toHaveBeenCalledWith({ session });
+      expect(Invoice.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ _id: invoiceId, hospitalId: hospitalAId }),
+        expect.objectContaining({ $set: expect.objectContaining({ status: 'PAID' }) }),
+        { session, new: true },
+      );
       expect(PaymentTransaction.create).toHaveBeenCalledWith(
         [
           expect.objectContaining({
@@ -327,6 +335,10 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       const session = makeMockSession();
       vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
       vi.spyOn(Invoice, 'findOne').mockReturnValue(mockSessionQuery(mockInvoice));
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockImplementation((async (_f: any, update: any) => {
+        Object.assign(mockInvoice, update.$set);
+        return mockInvoice;
+      }) as any);
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
       vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
       vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
@@ -474,6 +486,10 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       const session = makeMockSession();
       vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
       vi.spyOn(Invoice, 'findOne').mockReturnValue(mockSessionQuery(mockInvoice));
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockImplementation((async (_f: any, update: any) => {
+        Object.assign(mockInvoice, update.$set);
+        return mockInvoice;
+      }) as any);
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
       vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
       vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
@@ -875,9 +891,10 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
       vi.spyOn(Invoice, 'findOne').mockReturnValue(mockSessionQuery(mockInvoice));
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
-      // Simulate MongoDB duplicate key error E11000 on concurrent race
+      // Simulate MongoDB duplicate key error E11000 on gateway idempotency unique index
       const dupError: any = new Error('E11000 duplicate key error collection');
       dupError.code = 11000;
+      dupError.keyPattern = { hospitalId: 1, paymentMethod: 1, gatewayTransactionId: 1 };
       vi.spyOn(PaymentTransaction, 'create').mockRejectedValue(dupError);
 
       const res = await makeRequest(app, {
@@ -924,6 +941,9 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       const session = makeMockSession();
       vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
       vi.spyOn(Invoice, 'findOne').mockReturnValue(mockSessionQuery(mockInvoice));
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockRejectedValue(
+        new Error('Simulated invoice write failure'),
+      );
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
       vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
       const auditSpy = vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
@@ -1021,6 +1041,10 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       vi.spyOn(Invoice, 'findOne')
         .mockReturnValueOnce(mockSessionQuery(makeFreshInvoice()))
         .mockReturnValueOnce(mockSessionQuery(makeFreshInvoice()));
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockImplementation((async (_f: any, update: any) => ({
+        ...makeFreshInvoice(),
+        ...update.$set,
+      })) as any);
       vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
       vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
       vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
@@ -1038,6 +1062,151 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(s1.endSession).toHaveBeenCalledTimes(1);
       expect(s2.commitTransaction).toHaveBeenCalledTimes(1);
       expect(s2.endSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('should retry commitTransaction ONLY on UnknownTransactionCommitResult and succeed (200)', async () => {
+      const payload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 100.0,
+          currency: 'USD',
+          gatewayTransactionId: 'pi_unknown_commit_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+
+      const unknownErr: any = new Error('Unknown commit result');
+      unknownErr.errorLabels = ['UnknownTransactionCommitResult'];
+
+      const session = makeMockSession();
+      session.commitTransaction
+        .mockRejectedValueOnce(unknownErr)
+        .mockResolvedValueOnce(undefined);
+      vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValue(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'USD',
+          totalAmount: 100.0,
+          paidAmount: 0,
+          balanceDue: 100.0,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValue({ status: 'PAID' } as any);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
+      const createSpy = vi
+        .spyOn(PaymentTransaction, 'create')
+        .mockResolvedValue([{ _id: transactionId }] as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(payload)) },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.status).toBe('processed');
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(session.commitTransaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('should return 409 CONCURRENT_PAYMENT_CONFLICT when conditional invoice update fails', async () => {
+      const payload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 80.0,
+          currency: 'USD',
+          gatewayTransactionId: 'pi_concurrent_balance_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+
+      const session = makeMockSession();
+      vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValue(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'USD',
+          totalAmount: 100.0,
+          paidAmount: 0,
+          balanceDue: 100.0,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValue(null);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
+      vi.spyOn(PaymentTransaction, 'create').mockResolvedValue([{ _id: transactionId }] as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(payload)) },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(409);
+      expect(res.body.error.code).toBe('CONCURRENT_PAYMENT_CONFLICT');
+      expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+      expect(session.commitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('should NOT treat unrelated E11000 errors as already_processed (500)', async () => {
+      const payload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 50.0,
+          currency: 'USD',
+          gatewayTransactionId: 'pi_unrelated_dup_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+
+      const session = makeMockSession();
+      vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValue(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'USD',
+          totalAmount: 100.0,
+          paidAmount: 0,
+          balanceDue: 100.0,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
+      const unrelatedDup: any = new Error('E11000 duplicate key on invoiceNumber');
+      unrelatedDup.code = 11000;
+      unrelatedDup.keyPattern = { invoiceNumber: 1 };
+      vi.spyOn(PaymentTransaction, 'create').mockRejectedValue(unrelatedDup);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(payload)) },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(500);
+      expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+      expect(session.commitTransaction).not.toHaveBeenCalled();
     });
   });
 

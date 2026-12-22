@@ -36,9 +36,10 @@ async function startServer() {
     server = http.createServer(app);
     socketService.initialize(server);
 
-    server.listen(env.PORT, () => {
-      logger.info(`MedCoreHMS server listening on port ${env.PORT}`, {
+    server.listen(env.PORT, '0.0.0.0', () => {
+      logger.info(`MedCoreHMS server listening on 0.0.0.0:${env.PORT}`, {
         healthEndpoint: `http://localhost:${env.PORT}/api/health`,
+        readinessEndpoint: `http://localhost:${env.PORT}/api/health/ready`,
         environment: env.NODE_ENV,
       });
     });

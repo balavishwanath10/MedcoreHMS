@@ -1016,16 +1016,32 @@ export class BillingController {
         const AMOUNT_ROUNDING_TOLERANCE = 0.009;
         const canonicalIdempotencyKey = `${provider}:${rawGatewayId}`;
         const MAX_TXN_RETRIES = 3;
+        const MAX_COMMIT_RETRIES = 3;
 
-        const isTransientTxnError = (err: any): boolean =>
+        const hasErrorLabel = (err: any, label: string): boolean =>
           Boolean(
             err &&
-            ((typeof err.hasErrorLabel === 'function' &&
-              err.hasErrorLabel('TransientTransactionError')) ||
-              (Array.isArray(err.errorLabels) &&
-                err.errorLabels.includes('TransientTransactionError')) ||
-              err.code === 112),
+            ((typeof err.hasErrorLabel === 'function' && err.hasErrorLabel(label)) ||
+              (Array.isArray(err.errorLabels) && err.errorLabels.includes(label))),
           );
+
+        const isTransientTxnError = (err: any): boolean =>
+          Boolean(err && (hasErrorLabel(err, 'TransientTransactionError') || err.code === 112));
+
+        const isUnknownCommitError = (err: any): boolean =>
+          hasErrorLabel(err, 'UnknownTransactionCommitResult');
+
+        const isGatewayIdempotencyDuplicateError = (err: any): boolean => {
+          if (err?.code !== 11000) return false;
+          const keyPattern = err.keyPattern ? Object.keys(err.keyPattern) : [];
+          const keyValue = err.keyValue ? Object.keys(err.keyValue) : [];
+          const msg = String(err.message || '');
+          const keys = [...keyPattern, ...keyValue];
+          if (keys.some((k) => k === 'gatewayTransactionId' || k === 'idempotencyKey')) {
+            return true;
+          }
+          return /gatewayTransactionId|idempotencyKey/i.test(msg);
+        };
 
         const isTransactionUnavailableError = (err: any): boolean => {
           const msg = String(err?.message || '');
@@ -1274,16 +1290,51 @@ export class BillingController {
               { session },
             );
 
-            invoice.paidAmount = parseFloat((invoice.paidAmount + paidAmt).toFixed(2));
-            const rawBalance = parseFloat((invoice.totalAmount - invoice.paidAmount).toFixed(2));
-            invoice.balanceDue = rawBalance <= AMOUNT_ROUNDING_TOLERANCE ? 0 : rawBalance;
-            if (invoice.balanceDue <= 0) {
-              invoice.status = 'PAID';
-              invoice.paidAt = new Date();
-            } else {
-              invoice.status = 'PARTIALLY_PAID';
+            const newPaidAmount = parseFloat((invoice.paidAmount + paidAmt).toFixed(2));
+            const rawBalance = parseFloat((invoice.totalAmount - newPaidAmount).toFixed(2));
+            const newBalanceDue = rawBalance <= AMOUNT_ROUNDING_TOLERANCE ? 0 : rawBalance;
+            const newStatus = newBalanceDue <= 0 ? 'PAID' : 'PARTIALLY_PAID';
+            const updateFields: Record<string, unknown> = {
+              paidAmount: newPaidAmount,
+              balanceDue: newBalanceDue,
+              status: newStatus,
+              ...(newBalanceDue <= 0 ? { paidAt: new Date() } : {}),
+            };
+
+            // Conditional update guards against concurrent distinct events overpaying the invoice
+            const updatedInvoice = await Invoice.findOneAndUpdate(
+              {
+                _id: invoice._id,
+                hospitalId: invoice.hospitalId,
+                isDeleted: false,
+                status: { $in: ['DRAFT', 'ISSUED', 'PARTIALLY_PAID'] },
+                balanceDue: { $gte: paidAmt - AMOUNT_ROUNDING_TOLERANCE },
+              },
+              { $set: updateFields },
+              { session, new: true },
+            );
+
+            if (!updatedInvoice) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.warn('Webhook conditional invoice update failed due to concurrent change', {
+                provider,
+                reason: 'concurrent_balance_conflict',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 409,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'CONCURRENT_PAYMENT_CONFLICT',
+                    message: 'Invoice balance or status changed concurrently; retry webhook',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
             }
-            await invoice.save({ session });
 
             await recordAuditEvent({
               hospitalId: invoice.hospitalId,
@@ -1304,18 +1355,62 @@ export class BillingController {
               throwOnError: true,
             });
 
-            await session.commitTransaction();
-            transactionStarted = false;
-            finalInvoiceStatus = invoice.status;
-            break;
+            // Safely commit transaction; on UnknownTransactionCommitResult retry commitTransaction ONLY
+            // (never re-run the transaction body blindly when commit outcome is uncertain)
+            let commitConfirmed = false;
+            let commitOutcomeUnknown = false;
+            for (let commitAttempt = 1; commitAttempt <= MAX_COMMIT_RETRIES; commitAttempt++) {
+              try {
+                await session.commitTransaction();
+                commitConfirmed = true;
+                transactionStarted = false;
+                break;
+              } catch (commitErr: any) {
+                if (isUnknownCommitError(commitErr)) {
+                  if (commitAttempt < MAX_COMMIT_RETRIES) {
+                    continue;
+                  }
+                  commitOutcomeUnknown = true;
+                  break;
+                }
+                throw commitErr;
+              }
+            }
+
+            if (commitOutcomeUnknown) {
+              transactionStarted = false;
+              logger.error('Payment webhook commit outcome unknown after bounded retries', {
+                provider,
+                reason: 'commit_outcome_unknown',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 503,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'COMMIT_OUTCOME_UNKNOWN',
+                    message: 'Payment commit outcome uncertain; retry webhook idempotently',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
+
+            if (commitConfirmed) {
+              finalInvoiceStatus = newStatus;
+              break;
+            }
           } catch (txErr: any) {
             if (session && transactionStarted) {
               await session.abortTransaction().catch(() => undefined);
               transactionStarted = false;
             }
 
-            if (txErr?.code === 11000) {
-              logger.info('Concurrent duplicate webhook caught by unique index', {
+            // Handle duplicate key ONLY when caused by the gateway idempotency unique constraints
+            if (isGatewayIdempotencyDuplicateError(txErr)) {
+              logger.info('Concurrent duplicate webhook caught by gateway idempotency index', {
                 provider,
                 ...(requestId ? { requestId } : {}),
               });
