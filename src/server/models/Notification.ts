@@ -116,7 +116,12 @@ NotificationSchema.index({ hospitalId: 1, recipientUserId: 1, createdAt: -1 });
 NotificationSchema.index({ hospitalId: 1, recipientUserId: 1, isRead: 1, createdAt: -1 });
 NotificationSchema.index(
   { hospitalId: 1, recipientUserId: 1, idempotencyKey: 1 },
-  { unique: true, sparse: true },
+  {
+    unique: true,
+    partialFilterExpression: {
+      idempotencyKey: { $type: 'string' },
+    },
+  },
 );
 
 export const Notification: Model<NotificationDocument> =

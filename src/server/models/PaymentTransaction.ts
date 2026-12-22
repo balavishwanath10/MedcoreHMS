@@ -86,7 +86,12 @@ PaymentTransactionSchema.index({ hospitalId: 1, invoiceId: 1 });
 PaymentTransactionSchema.index({ hospitalId: 1, patientId: 1, createdAt: -1 });
 PaymentTransactionSchema.index(
   { hospitalId: 1, idempotencyKey: 1 },
-  { unique: true, sparse: true },
+  {
+    unique: true,
+    partialFilterExpression: {
+      idempotencyKey: { $type: 'string' },
+    },
+  },
 );
 PaymentTransactionSchema.index(
   { hospitalId: 1, paymentMethod: 1, gatewayTransactionId: 1 },

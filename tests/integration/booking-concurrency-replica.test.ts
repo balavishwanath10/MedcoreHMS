@@ -10,6 +10,7 @@ import { DoctorProfile } from '../../src/server/models/DoctorProfile.js';
 import { PatientProfile } from '../../src/server/models/PatientProfile.js';
 import { DoctorAvailability } from '../../src/server/models/DoctorAvailability.js';
 import { Appointment } from '../../src/server/models/Appointment.js';
+import { ScheduledReminder } from '../../src/server/models/ScheduledReminder.js';
 import {
   prepareReplicaTestConnection,
   inspectCollectionIndexesReadOnly,
@@ -45,6 +46,11 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
     if (mongoose.connection.readyState !== 1) return;
     const hId = testHospitalId;
     const dependentTargets: CleanupTarget[] = [
+      {
+        name: 'ScheduledReminder',
+        deleteMany: () => ScheduledReminder.deleteMany({ hospitalId: hId }),
+        countRemaining: () => ScheduledReminder.countDocuments({ hospitalId: hId }),
+      },
       {
         name: 'Appointment',
         deleteMany: () => Appointment.deleteMany({ hospitalId: hId }),
@@ -146,7 +152,8 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       // Create synthetic test hospital tenant owned by this runId
       const hospital = await Hospital.create({
         name: `Replica Concurrency Test Hospital ${runId}`,
-        code: `HOSP-REP-${testSuffix.slice(-6)}`,
+        code: `RP${runId.slice(-6).toUpperCase()}`,
+        slug: `replica-test-${runId}`,
         licenseNumber: `LIC-REP-${testSuffix.slice(-6)}`,
         email: `replica-${runId}@hospital.test`,
         phone: '555-0199',
@@ -164,7 +171,7 @@ describe('Real MongoDB Replica-Set Booking Concurrency Integration Tests', () =>
       const dept = await Department.create({
         hospitalId: testHospitalId,
         name: `General Medicine Replica ${runId}`,
-        code: `GEN-REP-${testSuffix.slice(-4)}`,
+        code: `GR${runId.slice(-6).toUpperCase()}`,
         isActive: true,
       });
 
