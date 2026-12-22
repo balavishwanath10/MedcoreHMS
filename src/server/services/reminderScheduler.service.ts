@@ -34,8 +34,46 @@ export interface ReminderInfrastructureReport {
   limitations: string[];
 }
 
+export const MAX_TIMEOUT_DELAY_MS = 2_147_483_647; // Max 32-bit signed int delay (~24.85 days)
+
 class ReminderSchedulerService {
   private jobs: Map<string, ScheduledReminderJob> = new Map();
+
+  /**
+   * Arms a bounded timer chunk so delays beyond MAX_TIMEOUT_DELAY_MS never trigger
+   * Node.js TimeoutOverflowWarning (which clamps to 1ms and fires prematurely).
+   */
+  private armJobTimer(job: ScheduledReminderJob, onDue: () => Promise<void>): void {
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = null;
+    }
+    if (job.status !== 'SCHEDULED') {
+      return;
+    }
+
+    const remainingMs = job.scheduledFor.getTime() - Date.now();
+    const nextDelayMs = Math.max(0, Math.min(remainingMs, MAX_TIMEOUT_DELAY_MS));
+
+    const timer = setTimeout(async () => {
+      job.timer = null;
+      if (job.status !== 'SCHEDULED') {
+        return;
+      }
+      const stillRemainingMs = job.scheduledFor.getTime() - Date.now();
+      if (stillRemainingMs > 0) {
+        this.armJobTimer(job, onDue);
+        return;
+      }
+      await onDue();
+    }, nextDelayMs);
+
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    job.timer = timer;
+  }
 
   /**
    * Reports infrastructure readiness for scheduled reminders.
@@ -201,16 +239,10 @@ class ReminderSchedulerService {
         timer: null,
       };
 
-      const timer = setTimeout(async () => {
-        await this.executeReminderJob(jobId);
-      }, delayMs);
-
-      if (timer && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-
-      job.timer = timer;
       this.jobs.set(jobId, job);
+      this.armJobTimer(job, async () => {
+        await this.executeReminderJob(jobId);
+      });
       scheduledJobs.push(job);
 
       logger.info('Appointment reminder scheduled successfully', {
@@ -280,16 +312,10 @@ class ReminderSchedulerService {
             timer: null,
           };
 
-          const timer = setTimeout(async () => {
-            await this.executeReminderRecord(reminder);
-          }, delayMs);
-
-          if (timer && typeof timer.unref === 'function') {
-            timer.unref();
-          }
-
-          job.timer = timer;
           this.jobs.set(jobId, job);
+          this.armJobTimer(job, async () => {
+            await this.executeReminderRecord(reminder);
+          });
 
           logger.info('Re-armed pending reminder timer following server restart', {
             jobId,

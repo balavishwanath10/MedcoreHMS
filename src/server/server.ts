@@ -5,6 +5,7 @@ import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
 import { socketService } from './services/socket.service.js';
 import { notificationQueueService } from './services/notificationQueue.service.js';
+import { reminderScheduler } from './services/reminderScheduler.service.js';
 
 let server: http.Server | null = null;
 
@@ -54,6 +55,7 @@ async function gracefulShutdown(signal: string) {
 
   await socketService.close().catch(() => undefined);
   await notificationQueueService.close().catch(() => undefined);
+  reminderScheduler.clearAll();
 
   if (server) {
     server.close(async () => {
