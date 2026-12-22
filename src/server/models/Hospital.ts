@@ -1,5 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
 import { IHospital, HospitalStatus } from '../../shared/types/index.js';
+import { isValidIsoCurrency } from '../utils/currency.js';
 
 export interface HospitalDocument extends Omit<IHospital, '_id'>, Document {}
 
@@ -17,7 +18,16 @@ const addressSchema = new Schema(
 const hospitalSettingsSchema = new Schema(
   {
     timezone: { type: String, default: 'UTC' },
-    currency: { type: String, default: 'USD' },
+    currency: {
+      type: String,
+      default: 'USD',
+      trim: true,
+      uppercase: true,
+      validate: {
+        validator: (v: string) => isValidIsoCurrency(v),
+        message: '{VALUE} is not a valid ISO 4217 currency code',
+      },
+    },
     appointmentSlotDurationMinutes: { type: Number, default: 30, min: 10, max: 120 },
     allowPatientPortalRegistration: { type: Boolean, default: true },
   },

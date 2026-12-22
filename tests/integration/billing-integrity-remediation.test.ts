@@ -8,6 +8,7 @@ import { LabOrder } from '../../src/server/models/LabOrder.js';
 import { Prescription } from '../../src/server/models/Prescription.js';
 import { PatientProfile } from '../../src/server/models/PatientProfile.js';
 import { AuditLog } from '../../src/server/models/AuditLog.js';
+import { Hospital } from '../../src/server/models/Hospital.js';
 import { generateAccessToken } from '../../src/server/utils/jwt.js';
 import { ROLES, UserRole } from '../../src/shared/constants/roles.js';
 
@@ -37,6 +38,9 @@ describe('Billing Data Integrity, Concurrency & Zero-Default Tax Remediation Tes
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(AuditLog, 'create').mockResolvedValue({} as any);
+    vi.spyOn(Hospital, 'findOne').mockReturnValue({
+      select: vi.fn().mockResolvedValue({ _id: hospitalAId, settings: { currency: 'USD' } }),
+    } as any);
   });
 
   describe('Duplicate Encounter Invoice Generation Prevention (409 Conflict)', () => {
@@ -207,6 +211,109 @@ describe('Billing Data Integrity, Concurrency & Zero-Default Tax Remediation Tes
       expect(res.statusCode).toBe(201);
       expect(res.body.success).toBe(true);
       expect(callCount).toBe(2); // Retried once and succeeded!
+    });
+  });
+
+  describe('Hospital-Specific Invoice Currency Enforcement', () => {
+    it('uses hospital configured INR currency for manual invoice creation (no USD fallback)', async () => {
+      const accountantToken = createToken(ROLES.ACCOUNTANT, hospitalAId);
+      vi.spyOn(Hospital, 'findOne').mockReturnValue({
+        select: vi.fn().mockResolvedValue({ _id: hospitalAId, settings: { currency: 'INR' } }),
+      } as any);
+      vi.spyOn(PatientProfile, 'findOne').mockResolvedValue({
+        _id: patientProfileId,
+        hospitalId: hospitalAId,
+        isDeleted: false,
+      } as any);
+      vi.spyOn(Invoice, 'countDocuments').mockResolvedValue(0);
+
+      let createdInvoiceData: any = null;
+      vi.spyOn(Invoice, 'create').mockImplementation((async (data: any) => {
+        createdInvoiceData = data;
+        return { _id: newInvoiceId, ...data };
+      }) as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers: { authorization: `Bearer ${accountantToken}` },
+        body: {
+          patientId: patientProfileId,
+          lineItems: [
+            { itemType: 'CONSULTATION', description: 'OPD Visit', quantity: 1, unitPrice: 500 },
+          ],
+        },
+      });
+
+      expect(res.statusCode).toBe(201);
+      expect(createdInvoiceData.currency).toBe('INR');
+      expect(res.body.data.currency).toBe('INR');
+    });
+
+    it('uses hospital configured EUR currency when generating invoice from encounter', async () => {
+      const doctorToken = createToken(ROLES.DOCTOR, hospitalAId, doctorUserId);
+      vi.spyOn(Hospital, 'findOne').mockReturnValue({
+        select: vi.fn().mockResolvedValue({ _id: hospitalAId, settings: { currency: 'EUR' } }),
+      } as any);
+      vi.spyOn(Encounter, 'findOne').mockResolvedValue({
+        _id: encounterId,
+        hospitalId: hospitalAId,
+        patientId: patientProfileId,
+        chiefComplaint: 'Checkup',
+        isDeleted: false,
+      } as any);
+      vi.spyOn(Invoice, 'findOne').mockResolvedValue(null);
+      vi.spyOn(LabOrder, 'find').mockResolvedValue([]);
+      vi.spyOn(Prescription, 'find').mockResolvedValue([]);
+      vi.spyOn(Invoice, 'countDocuments').mockResolvedValue(0);
+
+      let createdInvoiceData: any = null;
+      vi.spyOn(Invoice, 'create').mockImplementation((async (data: any) => {
+        createdInvoiceData = data;
+        return { _id: newInvoiceId, ...data };
+      }) as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: `/api/billing/invoices/generate-from-encounter/${encounterId}`,
+        headers: { authorization: `Bearer ${doctorToken}` },
+        body: {},
+      });
+
+      expect(res.statusCode).toBe(201);
+      expect(createdInvoiceData.currency).toBe('EUR');
+    });
+
+    it('rejects invoice issuance when hospital currency is missing or invalid ISO 4217 (no USD fallback)', async () => {
+      const accountantToken = createToken(ROLES.ACCOUNTANT, hospitalAId);
+      vi.spyOn(PatientProfile, 'findOne').mockResolvedValue({
+        _id: patientProfileId,
+        hospitalId: hospitalAId,
+        isDeleted: false,
+      } as any);
+      const createSpy = vi.spyOn(Invoice, 'create');
+
+      for (const badSettings of [{}, { currency: '' }, { currency: 'ZZZ' }, { currency: 'US' }]) {
+        vi.spyOn(Hospital, 'findOne').mockReturnValue({
+          select: vi.fn().mockResolvedValue({ _id: hospitalAId, settings: badSettings }),
+        } as any);
+
+        const res = await makeRequest(app, {
+          method: 'POST',
+          url: '/api/billing/invoices',
+          headers: { authorization: `Bearer ${accountantToken}` },
+          body: {
+            patientId: patientProfileId,
+            lineItems: [
+              { itemType: 'CONSULTATION', description: 'Visit', quantity: 1, unitPrice: 100 },
+            ],
+          },
+        });
+
+        expect(res.statusCode).toBe(400);
+        expect(res.body.error.code).toBe('HOSPITAL_CURRENCY_NOT_CONFIGURED');
+      }
+      expect(createSpy).not.toHaveBeenCalled();
     });
   });
 });

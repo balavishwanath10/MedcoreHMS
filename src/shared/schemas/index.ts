@@ -9,9 +9,22 @@ export const addressSchema = z.object({
   country: z.string().trim().min(2, 'Country must be at least 2 characters'),
 });
 
+const SUPPORTED_CURRENCIES: ReadonlySet<string> = new Set(
+  typeof Intl.supportedValuesOf === 'function'
+    ? Intl.supportedValuesOf('currency').map((c) => c.toUpperCase())
+    : ['USD', 'INR', 'EUR', 'GBP', 'AED', 'SGD', 'CAD', 'AUD', 'JPY'],
+);
+
 export const hospitalSettingsSchema = z.object({
   timezone: z.string().default('UTC'),
-  currency: z.string().default('USD'),
+  currency: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine((v) => /^[A-Z]{3}$/.test(v) && SUPPORTED_CURRENCIES.has(v), {
+      message: 'Currency must be a valid ISO 4217 3-letter code',
+    })
+    .default('USD'),
   appointmentSlotDurationMinutes: z.number().min(10).max(120).default(30),
   allowPatientPortalRegistration: z.boolean().default(true),
 });

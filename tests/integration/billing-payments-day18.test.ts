@@ -11,6 +11,7 @@ import { LabOrder } from '../../src/server/models/LabOrder.js';
 import { Prescription } from '../../src/server/models/Prescription.js';
 import { PatientProfile } from '../../src/server/models/PatientProfile.js';
 import { AuditLog } from '../../src/server/models/AuditLog.js';
+import { Hospital } from '../../src/server/models/Hospital.js';
 import { ROLES, UserRole } from '../../src/shared/constants/roles.js';
 
 describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Tests', () => {
@@ -43,6 +44,9 @@ describe('Day 18: Billing, Invoices & Verified Payment Processing Integration Te
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(Hospital, 'findOne').mockReturnValue({
+      select: vi.fn().mockResolvedValue({ _id: hospitalAId, settings: { currency: 'USD' } }),
+    } as any);
   });
 
   describe('POST /api/billing/invoices (Invoice Creation & Calculation)', () => {

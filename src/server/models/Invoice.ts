@@ -1,5 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
 import { IInvoice, IInvoiceLineItem, ITpaClaimDetails } from '../../shared/types/index.js';
+import { isValidIsoCurrency } from '../utils/currency.js';
 
 export interface InvoiceDocument extends Omit<IInvoice, '_id'>, Document {
   _id: mongoose.Types.ObjectId;
@@ -126,9 +127,13 @@ const InvoiceSchema = new Schema<InvoiceDocument>(
     },
     currency: {
       type: String,
+      required: [true, 'Invoice currency is required'],
       trim: true,
       uppercase: true,
-      default: 'USD',
+      validate: {
+        validator: (v: string) => isValidIsoCurrency(v),
+        message: '{VALUE} is not a valid ISO 4217 currency code',
+      },
     },
     status: {
       type: String,

@@ -1208,6 +1208,206 @@ describe('Payment Security & Cryptographic Webhook Reconciliation Remediation Te
       expect(session.abortTransaction).toHaveBeenCalledTimes(1);
       expect(session.commitTransaction).not.toHaveBeenCalled();
     });
+
+    it('should return 503 COMMIT_OUTCOME_UNKNOWN when UnknownTransactionCommitResult exhausts retries without aborting or re-running body', async () => {
+      const payload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 100.0,
+          currency: 'USD',
+          gatewayTransactionId: 'pi_unknown_commit_exhausted_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+
+      const unknownErr: any = new Error('Unknown commit result');
+      unknownErr.errorLabels = ['UnknownTransactionCommitResult'];
+
+      const session = makeMockSession();
+      session.commitTransaction.mockRejectedValue(unknownErr);
+      vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValue(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'USD',
+          totalAmount: 100.0,
+          paidAmount: 0,
+          balanceDue: 100.0,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValue({ status: 'PAID' } as any);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValue(mockSessionQuery(null));
+      const createSpy = vi
+        .spyOn(PaymentTransaction, 'create')
+        .mockResolvedValue([{ _id: transactionId }] as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValue([{}] as any);
+
+      const res = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(payload)) },
+        body: payload,
+      });
+
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error.code).toBe('COMMIT_OUTCOME_UNKNOWN');
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(session.commitTransaction).toHaveBeenCalledTimes(3);
+      expect(session.abortTransaction).not.toHaveBeenCalled();
+      expect(session.endSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('should reconcile non-USD INR Razorpay and EUR Stripe invoices and reject unsupported ISO codes or missing invoice currency', async () => {
+      // 1. Unsupported ISO 4217 code rejected
+      const badIsoPayload = {
+        type: 'payment.captured',
+        data: {
+          invoiceId,
+          amount: 500,
+          currency: 'ZZZ',
+          gatewayTransactionId: 'pay_bad_iso_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+      const badIsoRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: { 'x-razorpay-signature': signRazorpay(JSON.stringify(badIsoPayload)) },
+        body: badIsoPayload,
+      });
+      expect(badIsoRes.statusCode).toBe(400);
+      expect(badIsoRes.body.error.code).toBe('INVALID_CURRENCY');
+
+      // 2. Invoice missing valid currency rejected with 422 (no silent USD assumption)
+      const missingCurrPayload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 100,
+          currency: 'USD',
+          gatewayTransactionId: 'pi_missing_inv_curr_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+      const sMissing = makeMockSession();
+      vi.spyOn(mongoose, 'startSession').mockResolvedValueOnce(sMissing as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValueOnce(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          balanceDue: 100,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      const missingCurrRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(missingCurrPayload)) },
+        body: missingCurrPayload,
+      });
+      expect(missingCurrRes.statusCode).toBe(422);
+      expect(missingCurrRes.body.error.code).toBe('INVOICE_CURRENCY_MISSING');
+      expect(sMissing.abortTransaction).toHaveBeenCalledTimes(1);
+
+      // 3. Valid INR Razorpay webhook reconciles INR invoice cleanly
+      const inrPayload = {
+        type: 'payment.captured',
+        data: {
+          invoiceId,
+          amount: 1500,
+          currency: 'INR',
+          gatewayTransactionId: 'pay_inr_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+      const sInr = makeMockSession();
+      vi.spyOn(mongoose, 'startSession').mockResolvedValueOnce(sInr as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValueOnce(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'INR',
+          totalAmount: 1500,
+          paidAmount: 0,
+          balanceDue: 1500,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      const findAndUpdateSpy = vi
+        .spyOn(Invoice, 'findOneAndUpdate')
+        .mockResolvedValueOnce({ status: 'PAID' } as any);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValueOnce(mockSessionQuery(null));
+      vi.spyOn(PaymentTransaction, 'create').mockResolvedValueOnce([{ _id: transactionId }] as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValueOnce([{}] as any);
+
+      const inrRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/payment',
+        headers: { 'x-razorpay-signature': signRazorpay(JSON.stringify(inrPayload)) },
+        body: inrPayload,
+      });
+      expect(inrRes.statusCode).toBe(200);
+      expect(findAndUpdateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ currency: 'INR' }),
+        expect.any(Object),
+        expect.objectContaining({ session: sInr }),
+      );
+      expect(sInr.commitTransaction).toHaveBeenCalledTimes(1);
+
+      // 4. Valid EUR Stripe webhook reconciles EUR invoice cleanly
+      const eurPayload = {
+        type: 'payment_intent.succeeded',
+        data: {
+          invoiceId,
+          amount: 200,
+          currency: 'EUR',
+          gatewayTransactionId: 'pi_eur_001',
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+        },
+      };
+      const sEur = makeMockSession();
+      vi.spyOn(mongoose, 'startSession').mockResolvedValueOnce(sEur as any);
+      vi.spyOn(Invoice, 'findOne').mockReturnValueOnce(
+        mockSessionQuery({
+          _id: invoiceId,
+          hospitalId: hospitalAId,
+          patientId: patientProfileId,
+          currency: 'EUR',
+          totalAmount: 200,
+          paidAmount: 0,
+          balanceDue: 200,
+          status: 'ISSUED',
+          isDeleted: false,
+        }),
+      );
+      vi.spyOn(Invoice, 'findOneAndUpdate').mockResolvedValueOnce({ status: 'PAID' } as any);
+      vi.spyOn(PaymentTransaction, 'findOne').mockReturnValueOnce(mockSessionQuery(null));
+      vi.spyOn(PaymentTransaction, 'create').mockResolvedValueOnce([{ _id: transactionId }] as any);
+      vi.spyOn(AuditLog, 'create').mockResolvedValueOnce([{}] as any);
+
+      const eurRes = await makeRequest(app, {
+        method: 'POST',
+        url: '/api/billing/webhook/stripe',
+        headers: { 'stripe-signature': signStripe(JSON.stringify(eurPayload)) },
+        body: eurPayload,
+      });
+      expect(eurRes.statusCode).toBe(200);
+      expect(sEur.commitTransaction).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Direct Payment Recording & Role Isolation', () => {

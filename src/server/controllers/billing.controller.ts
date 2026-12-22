@@ -7,9 +7,11 @@ import { Encounter } from '../models/Encounter.js';
 import { LabOrder } from '../models/LabOrder.js';
 import { Prescription } from '../models/Prescription.js';
 import { PatientProfile } from '../models/PatientProfile.js';
+import { Hospital } from '../models/Hospital.js';
 import { invoiceCreateSchema, paymentRecordSchema } from '../../shared/schemas/index.js';
 import { ROLES } from '../../shared/constants/roles.js';
 import { recordAuditEvent } from '../utils/auditLogger.js';
+import { normalizeIsoCurrency, resolveHospitalCurrency } from '../utils/currency.js';
 import { logger } from '../utils/logger.js';
 import { IInvoiceLineItem } from '../../shared/types/index.js';
 
@@ -27,6 +29,33 @@ export class BillingController {
         res.status(400).json({
           success: false,
           error: { code: 'HOSPITAL_ID_REQUIRED', message: 'Hospital context is required' },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // Verify issuing hospital and resolve configured ISO 4217 currency (no silent USD fallback)
+      const hospital = await Hospital.findOne({ _id: hospitalId, isDeleted: false }).select(
+        'settings.currency',
+      );
+      if (!hospital) {
+        res.status(404).json({
+          success: false,
+          error: { code: 'HOSPITAL_NOT_FOUND', message: 'Hospital not found' },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const invoiceCurrency = resolveHospitalCurrency(hospital);
+      if (!invoiceCurrency) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'HOSPITAL_CURRENCY_NOT_CONFIGURED',
+            message:
+              'Issuing hospital must configure a valid ISO 4217 currency before issuing invoices',
+          },
           timestamp: new Date().toISOString(),
         });
         return;
@@ -81,6 +110,7 @@ export class BillingController {
           invoice = await Invoice.create({
             hospitalId,
             patientId: validated.patientId,
+            currency: invoiceCurrency,
             encounterId: validated.encounterId,
             invoiceNumber,
             lineItems: computedLineItems,
@@ -122,6 +152,7 @@ export class BillingController {
         details: {
           invoiceNumber: invoice.invoiceNumber,
           totalAmount,
+          currency: invoiceCurrency,
           patientId: validated.patientId,
         },
       });
@@ -402,6 +433,34 @@ export class BillingController {
       const taxAmount = parseFloat((subtotal * taxRate).toFixed(2));
       const totalAmount = parseFloat((subtotal + taxAmount).toFixed(2));
 
+      // Verify issuing hospital and resolve configured ISO 4217 currency (no silent USD fallback)
+      const hospital = await Hospital.findOne({
+        _id: encounter.hospitalId,
+        isDeleted: false,
+      }).select('settings.currency');
+      if (!hospital) {
+        res.status(404).json({
+          success: false,
+          error: { code: 'HOSPITAL_NOT_FOUND', message: 'Hospital not found' },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const invoiceCurrency = resolveHospitalCurrency(hospital);
+      if (!invoiceCurrency) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'HOSPITAL_CURRENCY_NOT_CONFIGURED',
+            message:
+              'Issuing hospital must configure a valid ISO 4217 currency before issuing invoices',
+          },
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
       // Generate invoice number with collision retry
       const year = new Date().getFullYear();
       let invoice = null;
@@ -417,6 +476,7 @@ export class BillingController {
           invoice = await Invoice.create({
             hospitalId: encounter.hospitalId,
             patientId: encounter.patientId,
+            currency: invoiceCurrency,
             encounterId: encounter._id.toString(),
             invoiceNumber,
             lineItems,
@@ -997,15 +1057,14 @@ export class BillingController {
           return;
         }
 
-        // 3. Strict ISO currency format validation
-        const normalizedCurrency =
-          typeof currency === 'string' ? currency.trim().toUpperCase() : '';
-        if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
+        // 3. Strict ISO 4217 currency format validation
+        const normalizedCurrency = normalizeIsoCurrency(currency);
+        if (!normalizedCurrency) {
           res.status(400).json({
             success: false,
             error: {
               code: 'INVALID_CURRENCY',
-              message: 'Webhook requires a valid 3-letter ISO currency code',
+              message: 'Webhook requires a valid ISO 4217 3-letter currency code',
             },
             timestamp: new Date().toISOString(),
           });
@@ -1160,12 +1219,30 @@ export class BillingController {
               break;
             }
 
-            // Strict currency reconciliation against invoice currency
-            const expectedCurrency = (
-              typeof invoice.currency === 'string' && invoice.currency.trim()
-                ? invoice.currency.trim()
-                : 'USD'
-            ).toUpperCase();
+            // Strict currency reconciliation against invoice currency (no silent USD fallback)
+            const expectedCurrency = normalizeIsoCurrency(invoice.currency);
+            if (!expectedCurrency) {
+              await session.abortTransaction();
+              transactionStarted = false;
+              logger.error('Webhook rejected: invoice is missing a valid ISO 4217 currency', {
+                provider,
+                invoiceId: normalizedInvoiceId,
+                reason: 'invoice_currency_missing',
+                ...(requestId ? { requestId } : {}),
+              });
+              responseOutcome = {
+                status: 422,
+                body: {
+                  success: false,
+                  error: {
+                    code: 'INVOICE_CURRENCY_MISSING',
+                    message: 'Invoice does not have a valid configured ISO 4217 currency',
+                  },
+                  timestamp: new Date().toISOString(),
+                },
+              };
+              break;
+            }
             if (normalizedCurrency !== expectedCurrency) {
               await session.abortTransaction();
               transactionStarted = false;
@@ -1306,6 +1383,7 @@ export class BillingController {
               {
                 _id: invoice._id,
                 hospitalId: invoice.hospitalId,
+                currency: expectedCurrency,
                 isDeleted: false,
                 status: { $in: ['DRAFT', 'ISSUED', 'PARTIALLY_PAID'] },
                 balanceDue: { $gte: paidAmt - AMOUNT_ROUNDING_TOLERANCE },
